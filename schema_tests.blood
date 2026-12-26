@@ -123,6 +123,45 @@ test "oneOf requires exactly one match" {
     }
 }
 
+test "draft 07 ignores $ref siblings during instance validation" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let schema: str = "{\"definitions\":{\"S\":{\"type\":\"string\"}},\"$$ref\":\"#/definitions/S\",\"type\":\"number\"}"
+        let ok = diags_for_instance(schema, "\"hello\"", .Draft07)?
+        assert ok.is_empty()
+        let bad = diags_for_instance(schema, "1", .Draft07)?
+        assert !bad.is_empty()
+    }
+}
+
+test "nullable enum still rejects null" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let bad = diags_for_instance("{\"type\":\"string\",\"nullable\":true,\"enum\":[\"a\"]}", "null", .Oas30)?
+        assert !bad.is_empty()
+        assert bad[0].code == "enum"
+    }
+}
+
+test "type array with enum still rejects null" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let bad = diags_for_instance("{\"type\":[\"string\",\"null\"],\"enum\":[\"a\"]}", "null", .Draft202012)?
+        assert !bad.is_empty()
+        assert bad[0].code == "enum"
+    }
+}
+
+test "draft 07 accepts boolean schemas" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let ok_true = diags_for_schema("true", .Draft07)?
+        assert ok_true.is_empty()
+        let ok_false = diags_for_schema("false", .Draft07)?
+        assert ok_false.is_empty()
+        let inst_true = diags_for_instance("true", "1", .Draft07)?
+        assert inst_true.is_empty()
+        let inst_false = diags_for_instance("false", "1", .Draft07)?
+        assert !inst_false.is_empty()
+    }
+}
+
 test "draft 2020-12 prefixItems" {
     provide { std.sys.MemFs, std.sys.Random.Fixed } {
         let bad = diags_for_instance("{\"type\":\"array\",\"prefixItems\":[{\"type\":\"string\"}]}", "[1]", .Draft202012)?

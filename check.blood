@@ -108,7 +108,6 @@ priv fn looks_like_schema(doc: yaml.Doc, root: yaml.NodeId) -> bool {
         bloodspec.node.get(doc, root, "type") is .Some(_)
             || bloodspec.node.get(doc, root, "properties") is .Some(_)
             || bloodspec.node.get(doc, root, "$$ref") is .Some(_)
-            || bloodspec.node.get(doc, root, "$$ref") is .Some(_)
             || bloodspec.node.get(doc, root, "allOf") is .Some(_)
             || bloodspec.node.get(doc, root, "anyOf") is .Some(_)
             || bloodspec.node.get(doc, root, "oneOf") is .Some(_)

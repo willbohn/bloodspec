@@ -77,6 +77,20 @@ test "3.0 operation requires responses" {
     }
 }
 
+test "operation-level path parameter satisfies the path template" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let diags = diags_for("v.yaml", "openapi: 3.0.3\ninfo:\n  title: t\n  version: 1\npaths:\n  /pets/{id}:\n    get:\n      parameters:\n        - name: id\n          in: path\n          required: true\n      responses:\n        \"200\":\n          description: ok\n")?
+        assert diags.is_empty()
+    }
+}
+
+test "OpenAPI 3.1 webhook keys are not treated as paths" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let diags = diags_for("v.yaml", "openapi: 3.1.0\ninfo:\n  title: t\n  version: 1\nwebhooks:\n  newPet:\n    post:\n      responses:\n        \"200\":\n          description: ok\n")?
+        assert diags.is_empty()
+    }
+}
+
 test "path template requires matching path parameter" {
     provide { std.sys.MemFs, std.sys.Random.Fixed } {
         let diags = diags_for("v.yaml", "openapi: 3.0.3\ninfo:\n  title: t\n  version: 1\npaths:\n  /pets/{id}:\n    get:\n      responses:\n        \"200\":\n          description: ok\n")?

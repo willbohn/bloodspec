@@ -47,7 +47,7 @@ priv fn check_schema(mut resolver: bloodspec.ref.Resolver, doc_idx: u64, id: yam
     let loaded = resolver.doc(doc_idx)
     let rid = bloodspec.node.resolved(loaded.doc, id)
     if loaded.doc.kind(rid) is .Scalar {
-        if dialect is .Draft202012 {
+        if dialect is .Draft202012 || dialect is .Draft07 {
             if bloodspec.node.as_bool(loaded.doc, rid) is .Some(_) {
                 return
             }
@@ -152,10 +152,9 @@ priv fn check_instance(mut resolver: bloodspec.ref.Resolver, schema_doc: u64, sc
         return
     }
     let sloaded = resolver.doc(schema_doc)
-    let iloaded = resolver.doc(inst_doc)
     let sid = bloodspec.node.resolved(sloaded.doc, schema)
     if sloaded.doc.kind(sid) is .Scalar {
-        if dialect is .Draft202012 {
+        if dialect is .Draft202012 || dialect is .Draft07 {
             if bloodspec.node.as_bool(sloaded.doc, sid) is .Some(ok) {
                 if !ok {
                     emit(resolver, inst_doc, instance, "false_schema", "instance is rejected by false schema", mut diags)
@@ -174,19 +173,7 @@ priv fn check_instance(mut resolver: bloodspec.ref.Resolver, schema_doc: u64, sc
         } catch {
             err => emit_ref(resolver, schema_doc, sid, err, mut diags),
         }
-        if dialect is .Oas30 || dialect is .Draft04 {
-            return
-        }
-    }
-    if dialect is .Oas30 {
-        if bloodspec.node.get(sloaded.doc, sid, "nullable") is .Some(n) {
-            if (bloodspec.node.as_bool(sloaded.doc, n) ?? false) && bloodspec.node.is_null(iloaded.doc, instance) {
-                return
-            }
-        }
-    }
-    if dialect is .Draft202012 || dialect is .Oas30 {
-        if bloodspec.node.is_null(iloaded.doc, instance) && type_allows_null(sloaded.doc, sid, dialect) {
+        if dialect is .Oas30 || dialect is .Draft04 || dialect is .Draft07 {
             return
         }
     }
@@ -250,33 +237,6 @@ priv fn is_type_name(name: str, dialect: Dialect) -> bool {
             false
         } else {
             true
-        }
-    } else {
-        false
-    }
-}
-
-priv fn type_allows_null(doc: yaml.Doc, schema: yaml.NodeId, dialect: Dialect) -> bool {
-    if dialect is .Oas30 {
-        if bloodspec.node.get(doc, schema, "nullable") is .Some(n) {
-            if bloodspec.node.as_bool(doc, n) ?? false {
-                return true
-            }
-        }
-    }
-    if bloodspec.node.get(doc, schema, "type") is .Some(t) {
-        if (bloodspec.node.as_str(doc, t) ?? "") == "null" {
-            true
-        } else if bloodspec.node.is_seq(doc, t) {
-            let found: bool = false
-            for it in bloodspec.node.seq_items(doc, t) {
-                if (bloodspec.node.as_str(doc, it) ?? "") == "null" {
-                    found = true
-                }
-            }
-            found
-        } else {
-            false
         }
     } else {
         false

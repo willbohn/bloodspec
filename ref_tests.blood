@@ -91,6 +91,68 @@ test "unresolved local pointer" {
     }
 }
 
+test "repeated missing refs stay unresolved" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let r = resolver_with("api.yaml", "a:\n  $$ref: '#/missing'\nb:\n  $$ref: '#/missing'\n")?
+        let first = r.resolve(0, "#/a")?
+        let first_unresolved: bool = false
+        try {
+            let _ = r.deref(first)?
+        } catch {
+            RefError.Unresolved { .. } => {
+                first_unresolved = true
+            },
+            RefError.Cycle { .. } => {
+                first_unresolved = false
+            },
+            RefError.InvalidPointer { .. } => {
+                first_unresolved = false
+            },
+            RefError.Remote { .. } => {
+                first_unresolved = false
+            },
+            RefError.Load { .. } => {
+                first_unresolved = false
+            },
+            RefError.Depth => {
+                first_unresolved = false
+            },
+            RefError.Expansion => {
+                first_unresolved = false
+            },
+        }
+        assert first_unresolved
+        let second = r.resolve(0, "#/b")?
+        let second_unresolved: bool = false
+        try {
+            let _ = r.deref(second)?
+        } catch {
+            RefError.Unresolved { .. } => {
+                second_unresolved = true
+            },
+            RefError.Cycle { .. } => {
+                second_unresolved = false
+            },
+            RefError.InvalidPointer { .. } => {
+                second_unresolved = false
+            },
+            RefError.Remote { .. } => {
+                second_unresolved = false
+            },
+            RefError.Load { .. } => {
+                second_unresolved = false
+            },
+            RefError.Depth => {
+                second_unresolved = false
+            },
+            RefError.Expansion => {
+                second_unresolved = false
+            },
+        }
+        assert second_unresolved
+    }
+}
+
 test "detects ref cycles" {
     provide { std.sys.MemFs, std.sys.Random.Fixed } {
         let r = resolver_with("api.yaml", "a:\n  $$ref: '#/b'\nb:\n  $$ref: '#/a'\n")?

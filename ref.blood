@@ -100,20 +100,30 @@ pub fn Resolver.resolve(mut r: Resolver, from: u64, raw: str) -> Target needs { 
 
 /// Follows `$ref` chains until a non-reference node, detecting cycles.
 pub fn Resolver.deref(mut r: Resolver, start: Target) -> Target needs { std.sys.Fs } fails { RefError } {
+    r.reset_stack()
     let cur: Target = start
     loop {
-        let loaded = r.docs[cur.doc].clone()
+        let loaded = r.doc(cur.doc)
         if bloodspec.node.ref_of(loaded.doc, cur.node) is .Some(raw) {
             let key = hop_key(loaded.path, cur.node)
             if stack_has(r.stack, key) {
+                r.reset_stack()
                 fail .Cycle { target: raw.clone() }
             }
             r.depth += 1
             if r.depth > r.max_depth {
+                r.reset_stack()
                 fail .Depth
             }
             r.stack.push(key)
-            cur = r.resolve(cur.doc, raw)?
+            try {
+                cur = r.resolve(cur.doc, raw)?
+            } catch {
+                err => {
+                    r.reset_stack()
+                    fail err
+                },
+            }
         } else {
             r.reset_stack()
             break cur
