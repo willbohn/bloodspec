@@ -1,0 +1,266 @@
+/// Load and parse diagnostics, and text, JSON, and SARIF renderers.
+namespace bloodspec.diag
+
+pub const VERSION: str = "0.1.0-dev"
+pub const TOOL_NAME: str = "bloodspec"
+
+/// Output encoding selected by `--format`.
+@derive(Copy, Eq) pub enum Format {
+    Text
+    Json
+    Sarif
+}
+
+/// One reported load or parse problem.
+pub struct Diagnostic {
+    pub path: str,
+    pub line: u64,
+    pub col: u64,
+    pub code: str,
+    pub message: str,
+}
+
+/// Builds a diagnostic from a typed load failure.
+pub fn from_load_error(err: bloodspec.load.LoadError) -> Diagnostic {
+    Diagnostic {
+        path: err.path(),
+        line: err.line(),
+        col: err.col(),
+        code: err.code(),
+        message: err.message(),
+    }
+}
+
+/// Parses a `--format` value.
+pub fn parse_format(name: str) -> Option<Format> {
+    if name == "text" {
+        .Some(.Text)
+    } else if name == "json" {
+        .Some(.Json)
+    } else if name == "sarif" {
+        .Some(.Sarif)
+    } else {
+        .None
+    }
+}
+
+/// Renders `diags` in `format`. Text output is empty when there are no diagnostics.
+pub fn render(format: Format, diags: Vec<Diagnostic>) -> str {
+    match format {
+        .Text => render_text(diags),
+        .Json => render_json(diags),
+        .Sarif => render_sarif(diags),
+    }
+}
+
+priv fn render_text(diags: Vec<Diagnostic>) -> str {
+    let out: str = ""
+    for d in diags {
+        out.push("${d.path}:${d.line}:${d.col}: error[${d.code}]: ${d.message}\n")
+    }
+    out
+}
+
+priv fn render_json(diags: Vec<Diagnostic>) -> str {
+    let out: str = "["
+    let i: u64 = 0
+    for d in diags {
+        if i > 0 {
+            out.push(",")
+        }
+        out.push("{\"path\":")
+        push_json_str(mut out, d.path)
+        out.push(",\"line\":${d.line},\"col\":${d.col},\"code\":")
+        push_json_str(mut out, d.code)
+        out.push(",\"message\":")
+        push_json_str(mut out, d.message)
+        out.push("}")
+        i += 1
+    }
+    out.push("]\n")
+    out
+}
+
+priv fn render_sarif(diags: Vec<Diagnostic>) -> str {
+    let out: str = "{\"$$schema\":\"https://json.schemastore.org/sarif-2.1.0.json\",\"version\":\"2.1.0\",\"runs\":[{\"tool\":{\"driver\":{\"name\":"
+    push_json_str(mut out, TOOL_NAME)
+    out.push(",\"version\":")
+    push_json_str(mut out, VERSION)
+    out.push("}},\"results\":[")
+    let i: u64 = 0
+    for d in diags {
+        if i > 0 {
+            out.push(",")
+        }
+        out.push("{\"ruleId\":")
+        push_json_str(mut out, d.code)
+        out.push(",\"level\":\"error\",\"message\":{\"text\":")
+        push_json_str(mut out, d.message)
+        out.push("},\"locations\":[{\"physicalLocation\":{\"artifactLocation\":{\"uri\":")
+        push_json_str(mut out, d.path)
+        out.push("},\"region\":{\"startLine\":${d.line},\"startColumn\":${d.col}}}}]}")
+        i += 1
+    }
+    out.push("]}]}\n")
+    out
+}
+
+priv fn push_json_str(mut out: str, s: str) {
+    out.push("\"")
+    let n: u64 = s.len()
+    let i: u64 = 0
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b == '"' {
+            out.push("\\\"")
+            i += 1
+        } else if b == '\\' {
+            out.push("\\\\")
+            i += 1
+        } else if b == '\n' {
+            out.push("\\n")
+            i += 1
+        } else if b == '\r' {
+            out.push("\\r")
+            i += 1
+        } else if b == '\t' {
+            out.push("\\t")
+            i += 1
+        } else if b < 0x20 {
+            out.push("\\u00")
+            out.push(hex_digit(b >> 4))
+            out.push(hex_digit(b & 0x0F))
+            i += 1
+        } else if (b & 0x80) == 0 {
+            // ASCII: append one byte as a one-character slice via decode.
+            let one: str = ascii_char(b)
+            out.push(one)
+            i += 1
+        } else {
+            let decoded = std.text.decode_char(s, i)
+            out.push(s[i..i + decoded.len])
+            i += decoded.len
+        }
+    }
+    out.push("\"")
+}
+
+priv fn hex_digit(n: u8) -> str {
+    match n {
+        0 => "0",
+        1 => "1",
+        2 => "2",
+        3 => "3",
+        4 => "4",
+        5 => "5",
+        6 => "6",
+        7 => "7",
+        8 => "8",
+        9 => "9",
+        10 => "a",
+        11 => "b",
+        12 => "c",
+        13 => "d",
+        14 => "e",
+        _ => "f",
+    }
+}
+
+priv fn ascii_char(b: u8) -> str {
+    match b {
+        0x20 => " ",
+        0x21 => "!",
+        0x23 => "#",
+        0x24 => "$",
+        0x25 => "%",
+        0x26 => "&",
+        0x27 => "'",
+        0x28 => "(",
+        0x29 => ")",
+        0x2A => "*",
+        0x2B => "+",
+        0x2C => ",",
+        0x2D => "-",
+        0x2E => ".",
+        0x2F => "/",
+        0x30 => "0",
+        0x31 => "1",
+        0x32 => "2",
+        0x33 => "3",
+        0x34 => "4",
+        0x35 => "5",
+        0x36 => "6",
+        0x37 => "7",
+        0x38 => "8",
+        0x39 => "9",
+        0x3A => ":",
+        0x3B => ";",
+        0x3C => "<",
+        0x3D => "=",
+        0x3E => ">",
+        0x3F => "?",
+        0x40 => "@",
+        0x41 => "A",
+        0x42 => "B",
+        0x43 => "C",
+        0x44 => "D",
+        0x45 => "E",
+        0x46 => "F",
+        0x47 => "G",
+        0x48 => "H",
+        0x49 => "I",
+        0x4A => "J",
+        0x4B => "K",
+        0x4C => "L",
+        0x4D => "M",
+        0x4E => "N",
+        0x4F => "O",
+        0x50 => "P",
+        0x51 => "Q",
+        0x52 => "R",
+        0x53 => "S",
+        0x54 => "T",
+        0x55 => "U",
+        0x56 => "V",
+        0x57 => "W",
+        0x58 => "X",
+        0x59 => "Y",
+        0x5A => "Z",
+        0x5B => "[",
+        0x5D => "]",
+        0x5E => "^",
+        0x5F => "_",
+        0x60 => "`",
+        0x61 => "a",
+        0x62 => "b",
+        0x63 => "c",
+        0x64 => "d",
+        0x65 => "e",
+        0x66 => "f",
+        0x67 => "g",
+        0x68 => "h",
+        0x69 => "i",
+        0x6A => "j",
+        0x6B => "k",
+        0x6C => "l",
+        0x6D => "m",
+        0x6E => "n",
+        0x6F => "o",
+        0x70 => "p",
+        0x71 => "q",
+        0x72 => "r",
+        0x73 => "s",
+        0x74 => "t",
+        0x75 => "u",
+        0x76 => "v",
+        0x77 => "w",
+        0x78 => "x",
+        0x79 => "y",
+        0x7A => "z",
+        0x7B => "{",
+        0x7C => "|",
+        0x7D => "}",
+        0x7E => "~",
+        _ => "?",
+    }
+}

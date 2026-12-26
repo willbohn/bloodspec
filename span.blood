@@ -1,0 +1,105 @@
+/// Byte-offset line table and 1-based source coordinates.
+namespace bloodspec.span
+
+/// Half-open byte range in a source document.
+@derive(Copy, Eq) pub struct Span {
+    pub start: u64,
+    pub end: u64,
+}
+
+/// 1-based line and Unicode-scalar column.
+@derive(Copy, Eq) pub struct Loc {
+    pub line: u64,
+    pub col: u64,
+}
+
+/// Line-start byte offsets for one source text.
+///
+/// `starts[0]` is always `0`. A trailing newline records a final empty line
+/// whose start equals `source.len()`.
+pub struct LineIndex {
+    pub starts: Vec<u64>,
+    pub len: u64,
+}
+
+/// Builds a line table from `source`. LF, CRLF, and lone CR each end a line.
+pub fn LineIndex.from_text(source: str) -> LineIndex {
+    let starts: Vec<u64> = [0]
+    let n: u64 = source.len()
+    let i: u64 = 0
+    while i < n {
+        let c: u8 = source.byte(i)
+        if c == '\r' {
+            if i + 1 < n && source.byte(i + 1) == '\n' {
+                i += 2
+            } else {
+                i += 1
+            }
+            starts.push(i)
+        } else if c == '\n' {
+            i += 1
+            starts.push(i)
+        } else {
+            i += 1
+        }
+    }
+    LineIndex { starts, len: n }
+}
+
+/// Maps a byte offset to a 1-based `(line, col)`.
+///
+/// Offsets past EOF clamp to `len`. Offsets that land inside a UTF-8 scalar
+/// move back to the preceding character boundary before the column is counted.
+pub fn LineIndex.loc(index: LineIndex, source: str, offset: u64) -> Loc {
+    let pos: u64 = if offset > index.len { index.len } else { offset }
+    let at: u64 = floor_boundary(source, pos)
+    let line_idx: u64 = line_of(index, at)
+    let line_start: u64 = index.starts[line_idx]
+    Loc { line: line_idx + 1, col: scalar_col(source, line_start, at) }
+}
+
+/// Location of the start of `span`.
+pub fn LineIndex.loc_span(index: LineIndex, source: str, span: Span) -> Loc {
+    index.loc(source, span.start)
+}
+
+priv fn floor_boundary(source: str, offset: u64) -> u64 {
+    if offset >= source.len() {
+        source.len()
+    } else if source.is_char_boundary(offset) {
+        offset
+    } else {
+        source.floor_char_boundary(offset)
+    }
+}
+
+priv fn line_of(index: LineIndex, offset: u64) -> u64 {
+    let n: u64 = index.starts.len()
+    if n == 0 {
+        return 0
+    }
+    let lo: u64 = 0
+    let hi: u64 = n
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2
+        if index.starts[mid] <= offset {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0 { 0 } else { lo - 1 }
+}
+
+priv fn scalar_col(source: str, line_start: u64, offset: u64) -> u64 {
+    let col: u64 = 1
+    let j: u64 = line_start
+    let end: u64 = if offset > source.len() { source.len() } else { offset }
+    while j < end {
+        if (source.byte(j) & 0xC0) != 0x80 {
+            col += 1
+        }
+        j += 1
+    }
+    col
+}

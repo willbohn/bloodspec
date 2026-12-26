@@ -1,0 +1,125 @@
+namespace bloodspec
+
+test "parses lint paths and flags" {
+    let cmd = cli.parse<Cli>(["lint", "--ruleset", "rules.yaml", "--format", "json", "a.yaml", "b.json"])?
+    match cmd {
+        .Lint { ruleset, format, paths } => {
+            assert (ruleset ?? "") == "rules.yaml"
+            assert format == "json"
+            assert paths.len() == 2
+            assert paths[0] == "a.yaml"
+            assert paths[1] == "b.json"
+        }
+    }
+}
+
+test "help and version parse as usage exits" {
+    let help_code: u8 = 99
+    try {
+        let _ = cli.parse<Cli>(["--help"])?
+    } catch {
+        u => {
+            help_code = u.code
+        },
+    }
+    assert help_code == 0
+    let ver_code: u8 = 99
+    try {
+        let _ = cli.parse<Cli>(["-V"])?
+    } catch {
+        u => {
+            ver_code = u.code
+        },
+    }
+    assert ver_code == 0
+}
+
+test "unknown flag is a usage error" {
+    let code: u8 = 0
+    try {
+        let _ = cli.parse<Cli>(["lint", "--nope", "a.yaml"])?
+    } catch {
+        u => {
+            code = u.code
+        },
+    }
+    assert code == 2
+}
+
+test "lint of valid YAML exits 0" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        std.sys.Fs.write("ok.yaml", std.bytes.of_str("openapi: 3.0.3\ninfo:\n  title: t\n  version: 1.0.0\npaths: {}\n"))?
+        std.sys.Env.Test.push_arg("lint")
+        std.sys.Env.Test.push_arg("ok.yaml")
+        assert run() == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+}
+
+test "lint of duplicate keys exits 1 with file:line:col" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        std.sys.Fs.write("dup.yaml", std.bytes.of_str("a: 1\na: 2\n"))?
+        std.sys.Env.Test.push_arg("lint")
+        std.sys.Env.Test.push_arg("dup.yaml")
+        assert run() == 1
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("dup.yaml:")
+        assert out.contains("duplicate_key")
+    }
+}
+
+test "lint without paths exits 2" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        std.sys.Env.Test.push_arg("lint")
+        assert run() == 2
+    }
+}
+
+test "unknown format exits 2" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        std.sys.Fs.write("ok.yaml", std.bytes.of_str("a: 1\n"))?
+        std.sys.Env.Test.push_arg("lint")
+        std.sys.Env.Test.push_arg("--format")
+        std.sys.Env.Test.push_arg("xml")
+        std.sys.Env.Test.push_arg("ok.yaml")
+        assert run() == 2
+    }
+}
+
+test "json format emits an empty array on success" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        std.sys.Fs.write("ok.json", std.bytes.of_str("{\"ok\":true}"))?
+        std.sys.Env.Test.push_arg("lint")
+        std.sys.Env.Test.push_arg("--format")
+        std.sys.Env.Test.push_arg("json")
+        std.sys.Env.Test.push_arg("ok.json")
+        assert run() == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "[]\n"
+    }
+}
+
+test "sarif format emits a 2.1.0 run" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        std.sys.Fs.write("bad.yaml", std.bytes.of_str("a: [\n"))?
+        std.sys.Env.Test.push_arg("lint")
+        std.sys.Env.Test.push_arg("--format")
+        std.sys.Env.Test.push_arg("sarif")
+        std.sys.Env.Test.push_arg("bad.yaml")
+        assert run() == 1
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("\"version\":\"2.1.0\"")
+        assert out.contains("\"name\":\"bloodspec\"")
+        assert out.contains("bad.yaml")
+        assert !out.contains("]}]}}")
+    }
+}
+
+test "missing file exits 1" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        std.sys.Env.Test.push_arg("lint")
+        std.sys.Env.Test.push_arg("nope.yaml")
+        assert run() == 1
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("nope.yaml:1:1:")
+    }
+}
