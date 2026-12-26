@@ -34,10 +34,25 @@ pub struct Rule {
     pub checks: Vec<Check>
 }
 
+/// One `extends` entry: a ruleset name or path, plus an optional modifier.
+pub struct ExtendsRef {
+    pub name: str
+    pub mode: Option<str>
+}
+
+/// Severity override for an inherited or local rule.
+pub struct Override {
+    pub id: str
+    pub severity: Severity
+}
+
 /// A loaded and validated ruleset.
 pub struct Ruleset {
     pub loaded: bloodspec.load.LoadedDoc
     pub rules: Vec<Rule>
+    pub extends: Vec<ExtendsRef>
+    pub overrides: Vec<Override>
+    pub builtin: Vec<bloodspec.builtin.Enabled>
 }
 
 /// Failure while loading or validating a ruleset.
@@ -51,15 +66,47 @@ pub struct RulesetError {
 
 /// Loads `path` as YAML or JSON and validates the Spectral ruleset shape.
 pub fn load_path(path: str) -> Ruleset needs { std.sys.Fs } fails { RulesetError } {
+    if bloodspec.builtin.is_builtin(path) {
+        builtin_ruleset(path)?
+    } else {
+        try {
+            let loaded = bloodspec.load.load_path(path)?
+            let parsed = parse_loaded(move loaded)?
+            resolve_extends(parsed)?
+        } catch {
+            bloodspec.load.LoadError.Io { path: p, kind } => fail load_fail(p, 1, 1, "io", "cannot read $p ($kind)"),
+            bloodspec.load.LoadError.Utf8 { path: p } => fail load_fail(p, 1, 1, "utf8", "$p is not valid UTF-8"),
+            bloodspec.load.LoadError.Parse { path: p, line, col, msg, .. } => fail load_fail(p, line, col, "syntax", msg),
+            bloodspec.load.LoadError.AliasBudget { path: p } => fail load_fail(p, 1, 1, "alias_limit", "$p exceeds the alias expansion budget"),
+            err => fail err,
+        }
+    }
+}
+
+/// Built-in recommended OAS ruleset used when `lint` is run without `--ruleset`.
+pub fn recommended() -> Ruleset fails { RulesetError } {
+    builtin_ruleset("oas:recommended")?
+}
+
+/// Builds a ruleset that enables the named built-in OAS rules.
+pub fn builtin_ruleset(name: str) -> Ruleset fails { RulesetError } {
+    if !bloodspec.builtin.is_builtin(name) {
+        fail load_fail(name, 1, 1, "ruleset", "unknown built-in ruleset '$name'")
+    }
     try {
-        let loaded = bloodspec.load.load_path(path)?
-        parse_loaded(move loaded)?
+        let loaded = bloodspec.load.load_bytes_with(name, "rules: {}\n", bloodspec.load.default_options())?
+        Ruleset {
+            loaded,
+            rules: [],
+            extends: [],
+            overrides: [],
+            builtin: bloodspec.builtin.enabled_for(bloodspec.builtin.default_mode(name)),
+        }
     } catch {
         bloodspec.load.LoadError.Io { path: p, kind } => fail load_fail(p, 1, 1, "io", "cannot read $p ($kind)"),
         bloodspec.load.LoadError.Utf8 { path: p } => fail load_fail(p, 1, 1, "utf8", "$p is not valid UTF-8"),
         bloodspec.load.LoadError.Parse { path: p, line, col, msg, .. } => fail load_fail(p, line, col, "syntax", msg),
         bloodspec.load.LoadError.AliasBudget { path: p } => fail load_fail(p, 1, 1, "alias_limit", "$p exceeds the alias expansion budget"),
-        err => fail err,
     }
 }
 
@@ -70,21 +117,23 @@ pub fn parse_loaded(move loaded: bloodspec.load.LoadedDoc) -> Ruleset fails { Ru
     if !bloodspec.node.is_map(loaded.doc, root) {
         fail at_node(loaded, offsets, root, "ruleset", "ruleset must be a mapping")
     }
-    if bloodspec.node.get(loaded.doc, root, "rules") is .None {
+    let extends = parse_extends(loaded, offsets, root)?
+    let rules: Vec<Rule> = []
+    let overrides: Vec<Override> = []
+    if bloodspec.node.get(loaded.doc, root, "rules") is .Some(rules_node) {
+        if !bloodspec.node.is_map(loaded.doc, rules_node) {
+            fail at_node(loaded, offsets, rules_node, "ruleset", "'rules' must be a mapping")
+        }
+        let keys = bloodspec.node.map_keys(loaded.doc, rules_node)
+        let vals = bloodspec.node.map_values(loaded.doc, rules_node)
+        for i in 0..keys.len() {
+            let id = bloodspec.node.as_str(loaded.doc, keys[i]) ?? ""
+            parse_rule_entry(loaded, offsets, id, vals[i], mut rules, mut overrides)?
+        }
+    } else if extends.is_empty() {
         fail at_node(loaded, offsets, root, "ruleset", "ruleset is missing 'rules'")
     }
-    let rules_node = bloodspec.node.get(loaded.doc, root, "rules") ?? root
-    if !bloodspec.node.is_map(loaded.doc, rules_node) {
-        fail at_node(loaded, offsets, rules_node, "ruleset", "'rules' must be a mapping")
-    }
-    let rules: Vec<Rule> = []
-    let keys = bloodspec.node.map_keys(loaded.doc, rules_node)
-    let vals = bloodspec.node.map_values(loaded.doc, rules_node)
-    for i in 0..keys.len() {
-        let id = bloodspec.node.as_str(loaded.doc, keys[i]) ?? ""
-        rules.push(parse_rule(loaded, offsets, id, vals[i])?)
-    }
-    Ruleset { loaded, rules }
+    Ruleset { loaded, rules, extends, overrides, builtin: [] }
 }
 
 /// Severity name used in diagnostics.
@@ -121,6 +170,229 @@ pub fn parse_fail_severity(name: str) -> Option<Severity> {
         .Some(.Hint)
     } else {
         .None
+    }
+}
+
+/// Resolves `extends`, applies modifiers, and merges local overrides.
+pub fn resolve_extends(move rs: Ruleset) -> Ruleset needs { std.sys.Fs } fails { RulesetError } {
+    let stack: Vec<str> = [canonical_name(rs.loaded.path)]
+    resolve_with_stack(move rs, mut stack)?
+}
+
+priv fn resolve_with_stack(move rs: Ruleset, mut stack: Vec<str>) -> Ruleset needs { std.sys.Fs } fails { RulesetError } {
+    let builtin: Vec<bloodspec.builtin.Enabled> = []
+    let rules: Vec<Rule> = []
+    for ext in rs.extends {
+        let parent = load_extends(rs.loaded.path, ext.name, mut stack)?
+        merge_parent(parent, ext.mode, mut builtin, mut rules)
+    }
+    for rule in rs.rules {
+        upsert_rule(mut rules, rule.clone())
+        remove_builtin(mut builtin, rule.id)
+    }
+    for ov in rs.overrides {
+        apply_override(ov, mut builtin, mut rules, rs.loaded, bloodspec.node.index_offsets(rs.loaded))?
+    }
+    Ruleset { loaded: rs.loaded, rules, extends: rs.extends, overrides: rs.overrides, builtin }
+}
+
+priv fn load_extends(from: str, name: str, mut stack: Vec<str>) -> Ruleset needs { std.sys.Fs } fails { RulesetError } {
+    if bloodspec.builtin.is_builtin(name) {
+        let key = canonical_name(name)
+        if stack.contains(key) {
+            fail load_fail(from, 1, 1, "extends_cycle", "ruleset extends cycle involving '$name'")
+        }
+        builtin_ruleset(name)?
+    } else {
+        let path = resolve_extends_path(from, name)
+        let key = canonical_name(path)
+        if stack.contains(key) {
+            fail load_fail(path, 1, 1, "extends_cycle", "ruleset extends cycle involving '$path'")
+        }
+        stack.push(key)
+        try {
+            let loaded = bloodspec.load.load_path(path)?
+            let parsed = parse_loaded(move loaded)?
+            let resolved = resolve_with_stack(move parsed, mut stack)?
+            stack.truncate(stack.len() - 1)
+            resolved
+        } catch {
+            bloodspec.load.LoadError.Io { path: p, kind } => fail load_fail(p, 1, 1, "io", "cannot read $p ($kind)"),
+            bloodspec.load.LoadError.Utf8 { path: p } => fail load_fail(p, 1, 1, "utf8", "$p is not valid UTF-8"),
+            bloodspec.load.LoadError.Parse { path: p, line, col, msg, .. } => fail load_fail(p, line, col, "syntax", msg),
+            bloodspec.load.LoadError.AliasBudget { path: p } => fail load_fail(p, 1, 1, "alias_limit", "$p exceeds the alias expansion budget"),
+            err => fail err,
+        }
+    }
+}
+
+priv fn merge_parent(parent: Ruleset, mode: Option<str>, mut builtin: Vec<bloodspec.builtin.Enabled>, mut rules: Vec<Rule>) {
+    let chosen = mode ?? "recommended"
+    if chosen == "off" {
+        for e in parent.builtin {
+            upsert_builtin(mut builtin, bloodspec.builtin.Enabled { id: e.id.clone(), description: e.description.clone(), severity: .Off })
+        }
+        for rule in parent.rules {
+            upsert_rule(mut rules, Rule { id: rule.id.clone(), description: rule.description.clone(), message: rule.message.clone(), severity: .Off, given: rule.given.clone(), resolved: rule.resolved, checks: rule.checks.clone() })
+        }
+    } else if chosen == "all" {
+        if bloodspec.builtin.is_builtin(parent.loaded.path) || !parent.builtin.is_empty() {
+            for e in bloodspec.builtin.enabled_for("all") {
+                upsert_builtin(mut builtin, e.clone())
+            }
+        }
+        for e in parent.builtin {
+            if bloodspec.builtin.lookup(e.id) is .None {
+                upsert_builtin(mut builtin, e.clone())
+            }
+        }
+        for rule in parent.rules {
+            upsert_rule(mut rules, rule.clone())
+        }
+    } else {
+        for e in parent.builtin {
+            upsert_builtin(mut builtin, e.clone())
+        }
+        for rule in parent.rules {
+            upsert_rule(mut rules, rule.clone())
+        }
+    }
+}
+
+priv fn upsert_builtin(mut builtin: Vec<bloodspec.builtin.Enabled>, move item: bloodspec.builtin.Enabled) {
+    if builtin_index(builtin, item.id) is .Some(i) {
+        builtin[i] = item
+    } else {
+        builtin.push(move item)
+    }
+}
+
+priv fn upsert_rule(mut rules: Vec<Rule>, move item: Rule) {
+    if rule_index(rules, item.id) is .Some(i) {
+        rules[i] = item
+    } else {
+        rules.push(move item)
+    }
+}
+
+priv fn remove_builtin(mut builtin: Vec<bloodspec.builtin.Enabled>, id: str) {
+    if builtin_index(builtin, id) is .Some(i) {
+        let kept: Vec<bloodspec.builtin.Enabled> = []
+        for j in 0..builtin.len() {
+            if j != i {
+                kept.push(builtin[j].clone())
+            }
+        }
+        builtin = kept
+    }
+}
+
+priv fn builtin_index(builtin: Vec<bloodspec.builtin.Enabled>, id: str) -> Option<u64> {
+    for i in 0..builtin.len() {
+        if builtin[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn rule_index(rules: Vec<Rule>, id: str) -> Option<u64> {
+    for i in 0..rules.len() {
+        if rules[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn canonical_name(name: str) -> str {
+    if bloodspec.builtin.is_builtin(name) {
+        "spectral:oas"
+    } else {
+        std.path.normalize(name)
+    }
+}
+
+priv fn resolve_extends_path(from: str, name: str) -> str {
+    if name.starts_with("/") {
+        name.clone()
+    } else if (try std.path.parent(from)) is .Ok(dir) {
+        std.path.join(dir, name)
+    } else {
+        name.clone()
+    }
+}
+
+priv fn apply_override(ov: Override, mut builtin: Vec<bloodspec.builtin.Enabled>, mut rules: Vec<Rule>, loaded: bloodspec.load.LoadedDoc, offsets: Vec<u64>) -> () fails { RulesetError } {
+    if builtin_index(builtin, ov.id) is .Some(i) {
+        builtin[i].severity = ov.severity
+    } else if rule_index(rules, ov.id) is .Some(i) {
+        rules[i].severity = ov.severity
+    } else if bloodspec.builtin.lookup(ov.id) is .Some(spec) {
+        builtin.push(bloodspec.builtin.Enabled { id: spec.id.clone(), description: spec.description.clone(), severity: ov.severity })
+    } else {
+        let root = loaded.doc.root_id() ?? yaml.NodeId { idx: 0 }
+        fail at_node(loaded, offsets, root, "ruleset", "override refers to unknown rule '${ov.id}'")
+    }
+}
+
+priv fn parse_extends(loaded: bloodspec.load.LoadedDoc, offsets: Vec<u64>, root: yaml.NodeId) -> Vec<ExtendsRef> fails { RulesetError } {
+    let out: Vec<ExtendsRef> = []
+    if bloodspec.node.get(loaded.doc, root, "extends") is .None {
+        out
+    } else {
+        let node = bloodspec.node.get(loaded.doc, root, "extends") ?? root
+        if bloodspec.node.as_str(loaded.doc, node) is .Some(name) {
+            out.push(ExtendsRef { name, mode: .None })
+            out
+        } else if bloodspec.node.is_seq(loaded.doc, node) {
+            for it in bloodspec.node.seq_items(loaded.doc, node) {
+                out.push(parse_one_extends(loaded, offsets, it)?)
+            }
+            out
+        } else {
+            fail at_node(loaded, offsets, node, "ruleset", "'extends' must be a string or sequence")
+        }
+    }
+}
+
+priv fn parse_one_extends(loaded: bloodspec.load.LoadedDoc, offsets: Vec<u64>, node: yaml.NodeId) -> ExtendsRef fails { RulesetError } {
+    if bloodspec.node.as_str(loaded.doc, node) is .Some(name) {
+        ExtendsRef { name, mode: .None }
+    } else if bloodspec.node.is_seq(loaded.doc, node) {
+        let items = bloodspec.node.seq_items(loaded.doc, node)
+        if items.len() != 2 {
+            fail at_node(loaded, offsets, node, "ruleset", "extends tuple must be [ruleset, recommended|all|off]")
+        }
+        let name = bloodspec.node.as_str(loaded.doc, items[0]) ?? ""
+        if name.is_empty() {
+            fail at_node(loaded, offsets, items[0], "ruleset", "extends ruleset name must be a string")
+        }
+        let mode = bloodspec.node.as_str(loaded.doc, items[1]) ?? ""
+        if mode != "recommended" && mode != "all" && mode != "off" {
+            fail at_node(loaded, offsets, items[1], "ruleset", "extends modifier must be recommended, all, or off")
+        }
+        ExtendsRef { name, mode: .Some(mode) }
+    } else {
+        fail at_node(loaded, offsets, node, "ruleset", "extends entry must be a string or [ruleset, modifier]")
+    }
+}
+
+priv fn parse_rule_entry(loaded: bloodspec.load.LoadedDoc, offsets: Vec<u64>, id: str, node: yaml.NodeId, mut rules: Vec<Rule>, mut overrides: Vec<Override>) -> () fails { RulesetError } {
+    if bloodspec.node.as_str(loaded.doc, node) is .Some(_) || bloodspec.node.as_number(loaded.doc, node) is .Some(_) {
+        overrides.push(Override { id: id.clone(), severity: parse_severity_node(loaded, offsets, node)? })
+    } else if bloodspec.node.is_map(loaded.doc, node) {
+        if bloodspec.node.get(loaded.doc, node, "given") is .None && bloodspec.node.get(loaded.doc, node, "then") is .None {
+            if bloodspec.node.get(loaded.doc, node, "severity") is .Some(s) {
+                overrides.push(Override { id: id.clone(), severity: parse_severity_node(loaded, offsets, s)? })
+            } else {
+                fail at_node(loaded, offsets, node, "ruleset", "rule '$id' override is missing 'severity'")
+            }
+        } else {
+            rules.push(parse_rule(loaded, offsets, id, node)?)
+        }
+    } else {
+        fail at_node(loaded, offsets, node, "ruleset", "rule '$id' must be a mapping or severity")
     }
 }
 
@@ -392,7 +664,11 @@ priv fn parse_severity(loaded: bloodspec.load.LoadedDoc, offsets: Vec<u64>, rule
     if bloodspec.node.get(loaded.doc, rule, "severity") is .None {
         .Warn
     } else {
-        let node = bloodspec.node.get(loaded.doc, rule, "severity") ?? rule
+        parse_severity_node(loaded, offsets, bloodspec.node.get(loaded.doc, rule, "severity") ?? rule)?
+    }
+}
+
+priv fn parse_severity_node(loaded: bloodspec.load.LoadedDoc, offsets: Vec<u64>, node: yaml.NodeId) -> Severity fails { RulesetError } {
         if bloodspec.node.as_str(loaded.doc, node) is .Some(s) {
             if s == "error" {
                 .Error
@@ -414,7 +690,6 @@ priv fn parse_severity(loaded: bloodspec.load.LoadedDoc, offsets: Vec<u64>, rule
         } else {
             fail at_node(loaded, offsets, node, "invalid_severity", "severity must be a name or Spectral number")
         }
-    }
 }
 
 priv fn numeric_severity(loaded: bloodspec.load.LoadedDoc, offsets: Vec<u64>, node: yaml.NodeId, n: f64) -> Severity fails { RulesetError } {

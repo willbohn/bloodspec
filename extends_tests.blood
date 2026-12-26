@@ -1,0 +1,111 @@
+namespace bloodspec.ruleset
+
+test "extends spectral oas recommended enables built-in rules" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.write("rules.yaml", std.bytes.of_str("extends: spectral:oas\n"))?
+        let rs = load_path("rules.yaml")?
+        assert !rs.builtin.is_empty()
+        assert rs.rules.is_empty()
+        let has_contact: bool = false
+        let has_license: bool = false
+        for e in rs.builtin {
+            if e.id == "info-contact" {
+                has_contact = true
+            }
+            if e.id == "info-license" {
+                has_license = true
+            }
+        }
+        assert has_contact
+        assert !has_license
+    }
+}
+
+test "extends tuple all enables optional rules" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.write("rules.yaml", std.bytes.of_str("extends:\n  - [bloodspec:oas, all]\n"))?
+        let rs = load_path("rules.yaml")?
+        let has_license: bool = false
+        for e in rs.builtin {
+            if e.id == "info-license" && e.severity is .Warn {
+                has_license = true
+            }
+        }
+        assert has_license
+    }
+}
+
+test "extends off disables inherited rules until overridden" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.write("rules.yaml", std.bytes.of_str("extends:\n  - [spectral:oas, off]\nrules:\n  info-contact: warn\n"))?
+        let rs = load_path("rules.yaml")?
+        let contact_on: bool = false
+        let desc_off: bool = true
+        for e in rs.builtin {
+            if e.id == "info-contact" && !(e.severity is .Off) {
+                contact_on = true
+            }
+            if e.id == "info-description" && !(e.severity is .Off) {
+                desc_off = false
+            }
+        }
+        assert contact_on
+        assert desc_off
+    }
+}
+
+test "severity override and off disable a built-in rule" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.write("rules.yaml", std.bytes.of_str("extends: spectral:oas\nrules:\n  info-contact: error\n  info-description: off\n  oas3-api-servers: -1\n"))?
+        let rs = load_path("rules.yaml")?
+        let contact_error: bool = false
+        let desc_off: bool = false
+        let servers_off: bool = false
+        for e in rs.builtin {
+            if e.id == "info-contact" && e.severity is .Error {
+                contact_error = true
+            }
+            if e.id == "info-description" && e.severity is .Off {
+                desc_off = true
+            }
+            if e.id == "oas3-api-servers" && e.severity is .Off {
+                servers_off = true
+            }
+        }
+        assert contact_error
+        assert desc_off
+        assert servers_off
+    }
+}
+
+test "local file extends merges parent rules" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.write("base.yaml", std.bytes.of_str("rules:\n  need-title:\n    given: $.info\n    then:\n      field: title\n      function: truthy\n"))?
+        std.sys.Fs.write("rules.yaml", std.bytes.of_str("extends: ./base.yaml\nrules:\n  extra:\n    given: $\n    then:\n      function: defined\n"))?
+        let rs = load_path("rules.yaml")?
+        assert rs.rules.len() == 2
+    }
+}
+
+test "extends cycle is rejected" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.write("a.yaml", std.bytes.of_str("extends: ./b.yaml\nrules: {}\n"))?
+        std.sys.Fs.write("b.yaml", std.bytes.of_str("extends: ./a.yaml\nrules: {}\n"))?
+        let failed: bool = false
+        try {
+            let _ = load_path("a.yaml")?
+        } catch {
+            RulesetError { code, .. } => {
+                failed = code == "extends_cycle"
+            },
+        }
+        assert failed
+    }
+}
+
+test "built-in ruleset names load without a file" {
+    provide { std.sys.MemFs } {
+        let rs = load_path("oas:recommended")?
+        assert !rs.builtin.is_empty()
+    }
+}

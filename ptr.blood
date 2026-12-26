@@ -12,6 +12,19 @@ pub struct Pointer {
     pub tokens: Vec<str>
 }
 
+/// RFC 6901 escapes `~` as `~0` and `/` as `~1`.
+pub fn escape_token(token: str) -> str {
+    token.replace("~", "~0").replace("/", "~1")
+}
+
+/// Appends one escaped token to a JSON Pointer (`""` is the document root).
+pub fn push_token(base: str, token: str) -> str {
+    let out: str = base.clone()
+    out.push("/")
+    out.push(escape_token(token))
+    out
+}
+
 /// Parses a JSON Pointer (`""`, `/`, `/foo/bar`) after optional URI-fragment percent-decoding.
 pub fn parse(raw: str) -> Pointer fails { PtrError } {
     let decoded = percent_decode(raw)?

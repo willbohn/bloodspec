@@ -1,0 +1,59 @@
+namespace bloodspec.diag
+
+priv fn lint_sarif_file(name: str, src: str) -> str fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.write(name, std.bytes.of_str(src))?
+        std.sys.Env.Test.push_arg("lint")
+        std.sys.Env.Test.push_arg("--format")
+        std.sys.Env.Test.push_arg("sarif")
+        std.sys.Env.Test.push_arg("--fail-severity")
+        std.sys.Env.Test.push_arg("warn")
+        std.sys.Env.Test.push_arg(name)
+        let _ = bloodspec.run()
+        std.sys.Stdio.Capture.stdout_text()?
+    }
+}
+
+priv fn check_sarif(text: str, uri: str) -> () fails { std.json.Bad } {
+    let bytes: [u8] = text
+    let cur = std.json.Cursor.new(bytes)
+    assert (cur.field("$$schema")?.as_str()?) == "https://json.schemastore.org/sarif-2.1.0.json"
+    assert (cur.field("version")?.as_str()?) == "2.1.0"
+    let driver = cur.field("runs")?.index(0)?.field("tool")?.field("driver")?
+    assert (driver.field("name")?.as_str()?) == "bloodspec"
+    assert (driver.field("version")?.as_str()?) == VERSION
+    assert (driver.field("informationUri")?.as_str()?) == "https://github.com/willbohn/bloodspec"
+    let rules = driver.field("rules")?
+    let results = cur.field("runs")?.index(0)?.field("results")?
+    let res = results.index(0)?
+    let rule_id = res.field("ruleId")?.as_str()?
+    let idx = res.field("ruleIndex")?.as_u64()?
+    assert (rules.index(idx)?.field("id")?.as_str()?) == rule_id
+    let level = res.field("level")?.as_str()?
+    assert level == "error" || level == "warning" || level == "note"
+    let loc = res.field("locations")?.index(0)?.field("physicalLocation")?
+    let span = loc.field("region")?
+    assert (span.field("startLine")?.as_u64()?) >= 1
+    assert (span.field("startColumn")?.as_u64()?) >= 1
+    assert (loc.field("artifactLocation")?.field("uri")?.as_str()?) == uri
+    let _ = res.field("properties")?.field("path")?.as_str()?
+    let short = rules.index(idx)?.field("shortDescription")?.field("text")?.as_str()?
+    assert !short.is_empty()
+    let def_level = rules.index(idx)?.field("defaultConfiguration")?.field("level")?.as_str()?
+    assert def_level == "error" || def_level == "warning" || def_level == "note"
+}
+
+test "sarif stdin uri is normalized" {
+    assert artifact_uri("-") == "<stdin>"
+    assert artifact_uri("dir\\a.yaml") == "dir/a.yaml"
+}
+
+test "sarif 2.1.0 output from OpenAPI 3.0 lint is structurally valid" {
+    let text = lint_sarif_file("spec.yaml", "openapi: 3.0.3\ninfo:\n  title: t\n  version: 1.0.0\npaths: {}\n")?
+    check_sarif(text, "spec.yaml")?
+}
+
+test "sarif 2.1.0 output from OpenAPI 3.1 lint is structurally valid" {
+    let text = lint_sarif_file("spec.json", "{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"t\",\"version\":\"1.0.0\"},\"paths\":{}}")?
+    check_sarif(text, "spec.json")?
+}

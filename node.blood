@@ -202,6 +202,49 @@ pub fn loc_of(loaded: bloodspec.load.LoadedDoc, offsets: Vec<u64>, id: yaml.Node
     loaded.index.loc(loaded.source, off)
 }
 
+/// 1-based end location of `id`, using the scalar text or the last descendant.
+pub fn loc_end_of(loaded: bloodspec.load.LoadedDoc, offsets: Vec<u64>, id: yaml.NodeId) -> bloodspec.span.Loc {
+    let start = loc_of(loaded, offsets, id)
+    let idx: u64 = id.idx.to_u64()
+    let off: u64 = if idx < offsets.len() { offsets[idx] } else { 0 }
+    let end_off = end_offset(loaded, offsets, id, off)
+    let end = loaded.index.loc(loaded.source, end_off)
+    if end.line < start.line || (end.line == start.line && end.col < start.col) {
+        start
+    } else {
+        end
+    }
+}
+
+priv fn end_offset(loaded: bloodspec.load.LoadedDoc, offsets: Vec<u64>, id: yaml.NodeId, start: u64) -> u64 {
+    let rid = resolved(loaded.doc, id)
+    if loaded.doc.kind(rid) is .Scalar || loaded.doc.kind(rid) is .Alias {
+        let text = loaded.doc.as_str(rid) ?? ""
+        let n: u64 = text.len()
+        if start + n <= loaded.source.len() {
+            start + n
+        } else {
+            loaded.source.len()
+        }
+    } else {
+        let last = last_offset(loaded, offsets, rid, start)
+        if last > start { last } else { start }
+    }
+}
+
+priv fn last_offset(loaded: bloodspec.load.LoadedDoc, offsets: Vec<u64>, id: yaml.NodeId, fallback: u64) -> u64 {
+    let n: u64 = loaded.doc.child_count(id)
+    if n == 0 {
+        fallback
+    } else if loaded.doc.at(id, n - 1) is .Some(child) {
+        let cidx: u64 = child.idx.to_u64()
+        let coff: u64 = if cidx < offsets.len() { offsets[cidx] } else { fallback }
+        end_offset(loaded, offsets, child, coff)
+    } else {
+        fallback
+    }
+}
+
 priv fn locate_scalar(source: str, text: str, from: u64) -> u64 {
     if text.is_empty() {
         from

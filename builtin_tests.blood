@@ -1,0 +1,120 @@
+namespace bloodspec.builtin
+
+priv fn apply_src(src: str, mode: str) -> Vec<bloodspec.diag.Diagnostic> fails { bloodspec.load.LoadError, std.sys.IoError } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let loaded = bloodspec.load.load_bytes_with("spec.yaml", src, bloodspec.load.default_options())?
+        let resolver = bloodspec.ref.Resolver.new()?
+        let idx = resolver.add_doc(move loaded)
+        let diags: Vec<bloodspec.diag.Diagnostic> = []
+        apply(mut resolver, idx, enabled_for(mode), mut diags)
+        diags
+    }
+}
+
+priv fn has_rule(diags: Vec<bloodspec.diag.Diagnostic>, id: str) -> bool {
+    let found: bool = false
+    for d in diags {
+        if d.code == id {
+            found = true
+        }
+    }
+    found
+}
+
+const CLEAN_30: str = "openapi: 3.0.3\ninfo:\n  title: t\n  version: 1.0.0\n  description: d\n  contact:\n    name: n\nservers:\n  - url: https://api.examplecorp.com\npaths:\n  /pets:\n    get:\n      operationId: listPets\n      description: list\n      tags: [Pets]\n      responses:\n        \"200\":\n          description: ok\ntags:\n  - name: Pets\n"
+
+test "recommended catalog enables core rules and leaves optional rules off" {
+    let rec = enabled_for("recommended")
+    let all = enabled_for("all")
+    assert rec.len() >= 20
+    assert all.len() > rec.len()
+    assert lookup("no-$$ref-siblings") is .Some(_)
+    assert lookup("openapi-tags-alphabetical") is .Some(_)
+    let alpha = lookup("openapi-tags-alphabetical") ?? Spec { id: "", description: "", severity: .Warn, recommended: true, oas30: true, oas31: true }
+    assert !alpha.recommended
+}
+
+test "clean recommended OpenAPI 3.0 document is quiet" {
+    let diags = apply_src(CLEAN_30, "recommended")?
+    assert diags.is_empty()
+}
+
+test "info and server recommended rules fire" {
+    let src = "openapi: 3.0.3\ninfo:\n  title: t\n  version: 1.0.0\npaths: {}\n"
+    let diags = apply_src(src, "recommended")?
+    assert has_rule(diags, "info-contact")
+    assert has_rule(diags, "info-description")
+    assert has_rule(diags, "oas3-api-servers")
+    assert !has_rule(diags, "info-license")
+}
+
+test "all mode enables optional info and tag rules" {
+    let src = "openapi: 3.0.3\ninfo:\n  title: t\n  version: 1.0.0\n  description: d\n  contact:\n    name: n\nservers:\n  - url: https://api.examplecorp.com\npaths: {}\n"
+    let diags = apply_src(src, "all")?
+    assert has_rule(diags, "info-license")
+    assert has_rule(diags, "openapi-tags")
+}
+
+test "operation rules report missing fields and duplicate ids" {
+    let src = "openapi: 3.0.3\ninfo:\n  title: t\n  version: 1.0.0\n  description: d\n  contact:\n    name: n\nservers:\n  - url: https://api.examplecorp.com\npaths:\n  /a:\n    get:\n      operationId: same id\n      responses:\n        \"400\":\n          description: no\n    post:\n      operationId: same id\n      tags: [Missing]\n      responses:\n        \"200\":\n          description: ok\n"
+    let diags = apply_src(src, "recommended")?
+    assert has_rule(diags, "operation-description")
+    assert has_rule(diags, "operation-operationId-unique")
+    assert has_rule(diags, "operation-operationId-valid-in-url")
+    assert has_rule(diags, "operation-success-response")
+    assert has_rule(diags, "operation-tags")
+    assert has_rule(diags, "operation-tag-defined")
+}
+
+test "path rules catch trailing slash, query, empty params, and path-params" {
+    let src = "openapi: 3.0.3\ninfo:\n  title: t\n  version: 1.0.0\n  description: d\n  contact:\n    name: n\nservers:\n  - url: https://api.examplecorp.com\npaths:\n  /pets/:\n    get:\n      operationId: a\n      description: d\n      tags: [Pets]\n      responses:\n        \"200\":\n          description: ok\n  /search?x=1:\n    get:\n      operationId: b\n      description: d\n      tags: [Pets]\n      responses:\n        \"200\":\n          description: ok\n  /bad/{}/x:\n    get:\n      operationId: c\n      description: d\n      tags: [Pets]\n      responses:\n        \"200\":\n          description: ok\n  /pets/{id}:\n    get:\n      operationId: d\n      description: d\n      tags: [Pets]\n      responses:\n        \"200\":\n          description: ok\ntags:\n  - name: Pets\n"
+    let diags = apply_src(src, "recommended")?
+    assert has_rule(diags, "path-keys-no-trailing-slash")
+    assert has_rule(diags, "path-not-include-query")
+    assert has_rule(diags, "path-declarations-must-exist")
+    assert has_rule(diags, "path-params")
+}
+
+test "path-params accepts a required declared parameter" {
+    let src = "openapi: 3.0.3\ninfo:\n  title: t\n  version: 1.0.0\n  description: d\n  contact:\n    name: n\nservers:\n  - url: https://api.examplecorp.com\npaths:\n  /pets/{id}:\n    get:\n      operationId: getPet\n      description: d\n      tags: [Pets]\n      parameters:\n        - name: id\n          in: path\n          required: true\n          schema:\n            type: string\n      responses:\n        \"200\":\n          description: ok\ntags:\n  - name: Pets\n"
+    let diags = apply_src(src, "recommended")?
+    assert !has_rule(diags, "path-params")
+}
+
+test "no-$$ref-siblings fires on OAS 3.0 and stays quiet on OAS 3.1" {
+    let src30 = "openapi: 3.0.3\ninfo:\n  title: t\n  version: 1.0.0\n  description: d\n  contact:\n    name: n\nservers:\n  - url: https://api.examplecorp.com\npaths: {}\ncomponents:\n  schemas:\n    Pet:\n      $$ref: '#/components/schemas/Base'\n      description: sibling\n    Base:\n      type: object\n"
+    let src31 = "openapi: 3.1.0\ninfo:\n  title: t\n  version: 1.0.0\n  description: d\n  contact:\n    name: n\nservers:\n  - url: https://api.examplecorp.com\npaths: {}\ncomponents:\n  schemas:\n    Pet:\n      $$ref: '#/components/schemas/Base'\n      description: sibling\n    Base:\n      type: object\n"
+    assert has_rule(apply_src(src30, "recommended")?, "no-$$ref-siblings")
+    assert !has_rule(apply_src(src31, "recommended")?, "no-$$ref-siblings")
+}
+
+test "enum rules catch duplicates and typed mismatches" {
+    let src = "openapi: 3.0.3\ninfo:\n  title: t\n  version: 1.0.0\n  description: d\n  contact:\n    name: n\nservers:\n  - url: https://api.examplecorp.com\npaths: {}\ncomponents:\n  schemas:\n    Used:\n      type: integer\n      enum: [1, 1, two]\nx-keep:\n  $$ref: '#/components/schemas/Used'\n"
+    let diags = apply_src(src, "recommended")?
+    assert has_rule(diags, "duplicated-entry-in-enum")
+    assert has_rule(diags, "typed-enum")
+}
+
+test "unused component is reported" {
+    let src = "openapi: 3.0.3\ninfo:\n  title: t\n  version: 1.0.0\n  description: d\n  contact:\n    name: n\nservers:\n  - url: https://api.examplecorp.com\npaths: {}\ncomponents:\n  schemas:\n    Orphan:\n      type: object\n"
+    assert has_rule(apply_src(src, "recommended")?, "oas3-unused-component")
+}
+
+test "duplicate operation parameters are reported" {
+    let src = "openapi: 3.0.3\ninfo:\n  title: t\n  version: 1.0.0\n  description: d\n  contact:\n    name: n\nservers:\n  - url: https://api.examplecorp.com\npaths:\n  /pets:\n    get:\n      operationId: listPets\n      description: d\n      tags: [Pets]\n      parameters:\n        - name: q\n          in: query\n          schema:\n            type: string\n        - name: q\n          in: query\n          schema:\n            type: string\n      responses:\n        \"200\":\n          description: ok\ntags:\n  - name: Pets\n"
+    assert has_rule(apply_src(src, "recommended")?, "operation-parameters")
+}
+
+test "server trailing slash is a recommended finding" {
+    let src = "openapi: 3.0.3\ninfo:\n  title: t\n  version: 1.0.0\n  description: d\n  contact:\n    name: n\nservers:\n  - url: https://api.examplecorp.com/\npaths: {}\n"
+    assert has_rule(apply_src(src, "recommended")?, "oas3-server-trailing-slash")
+}
+
+test "findings include line, pointer, and description" {
+    let src = "openapi: 3.0.3\ninfo:\n  title: t\n  version: 1.0.0\npaths: {}\n"
+    let diags = apply_src(src, "recommended")?
+    assert !diags.is_empty()
+    assert diags[0].line >= 1
+    assert diags[0].col >= 1
+    assert !diags[0].description.is_empty()
+}
