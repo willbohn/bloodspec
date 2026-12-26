@@ -1,0 +1,1012 @@
+/// Built-in Spectral-equivalent OpenAPI rulesets and native rule checkers.
+namespace bloodspec.builtin
+
+/// One catalogued built-in rule.
+pub struct Spec {
+    pub id: str
+    pub description: str
+    pub severity: bloodspec.ruleset.Severity
+    pub recommended: bool
+    pub oas30: bool
+    pub oas31: bool
+}
+
+/// One enabled built-in rule after `extends` and overrides.
+pub struct Enabled {
+    pub id: str
+    pub description: str
+    pub severity: bloodspec.ruleset.Severity
+}
+
+/// `true` when `name` is a built-in OAS ruleset identifier.
+pub fn is_builtin(name: str) -> bool {
+    name == "oas:recommended" || name == "oas:all" || name == "bloodspec:oas" || name == "spectral:oas" || name == "bloodspec:oas:recommended" || name == "bloodspec:oas:all" || name == "spectral:oas:recommended" || name == "spectral:oas:all"
+}
+
+/// Default modifier for a built-in ruleset name.
+pub fn default_mode(name: str) -> str {
+    if name == "oas:all" || name.ends_with(":all") {
+        "all"
+    } else {
+        "recommended"
+    }
+}
+
+/// Catalog description for `id`, if it is a built-in rule.
+pub fn description(id: str) -> Option<str> {
+    if lookup(id) is .Some(s) {
+        .Some(s.description.clone())
+    } else {
+        .None
+    }
+}
+
+/// Default severity name for a built-in rule.
+pub fn default_severity(id: str) -> Option<str> {
+    if lookup(id) is .Some(s) {
+        .Some(s.severity.name())
+    } else {
+        .None
+    }
+}
+
+/// Rules enabled by `mode` (`recommended`, `all`, or `off`).
+pub fn enabled_for(mode: str) -> Vec<Enabled> {
+    let out: Vec<Enabled> = []
+    if mode == "off" {
+        return out
+    }
+    for spec in catalog() {
+        if mode == "all" || spec.recommended {
+            out.push(Enabled { id: spec.id.clone(), description: spec.description.clone(), severity: spec.severity })
+        }
+    }
+    out
+}
+
+/// Looks up one catalog entry.
+pub fn lookup(id: str) -> Option<Spec> {
+    for spec in catalog() {
+        if spec.id == id {
+            return .Some(spec.clone())
+        }
+    }
+    .None
+}
+
+/// Applies enabled built-in rules to an OpenAPI document.
+pub fn apply(mut resolver: bloodspec.ref.Resolver, doc_idx: u64, enabled: Vec<Enabled>, mut diags: Vec<bloodspec.diag.Diagnostic>) -> () needs { std.sys.Fs } {
+    let loaded = resolver.doc(doc_idx)
+    if bloodspec.check.detect(loaded) is .OpenApi {
+        let root = loaded.doc.root_id() ?? yaml.NodeId { idx: 0 }
+        let ver = version_of(loaded.doc, root)
+        for rule in enabled {
+            if rule.severity is .Off {
+                continue
+            }
+            if lookup(rule.id) is .Some(spec) {
+                if applies(spec, ver) {
+                    run_rule(mut resolver, doc_idx, root, ver, rule, mut diags)
+                }
+            }
+        }
+    }
+}
+
+priv fn applies(spec: Spec, ver: str) -> bool {
+    if ver == "3.0" {
+        spec.oas30
+    } else if ver == "3.1" {
+        spec.oas31
+    } else {
+        spec.oas30 || spec.oas31
+    }
+}
+
+priv fn version_of(doc: yaml.Doc, root: yaml.NodeId) -> str {
+    if bloodspec.node.get(doc, root, "openapi") is .Some(v) {
+        let s = bloodspec.node.as_str(doc, v) ?? ""
+        if s.starts_with("3.1.") {
+            "3.1"
+        } else {
+            "3.0"
+        }
+    } else {
+        ""
+    }
+}
+
+priv fn run_rule(mut resolver: bloodspec.ref.Resolver, doc_idx: u64, root: yaml.NodeId, ver: str, rule: Enabled, mut diags: Vec<bloodspec.diag.Diagnostic>) -> () needs { std.sys.Fs } {
+    let id = rule.id.clone()
+    if id == "info-contact" {
+        check_truthy_field(resolver, doc_idx, root, "info.contact", rule, "Info object must have \"contact\" object.", mut diags)
+    } else if id == "info-description" {
+        check_truthy_field(resolver, doc_idx, root, "info.description", rule, "Info \"description\" must be present and non-empty string.", mut diags)
+    } else if id == "info-license" {
+        check_truthy_field(resolver, doc_idx, root, "info.license", rule, "Info object must have \"license\" object.", mut diags)
+    } else if id == "license-url" {
+        check_truthy_field(resolver, doc_idx, root, "info.license.url", rule, "License object must include \"url\".", mut diags)
+    } else if id == "contact-properties" {
+        check_contact_properties(resolver, doc_idx, root, rule, mut diags)
+    } else if id == "openapi-tags" {
+        check_openapi_tags(resolver, doc_idx, root, rule, mut diags)
+    } else if id == "openapi-tags-uniqueness" {
+        check_tags_unique(resolver, doc_idx, root, rule, mut diags)
+    } else if id == "openapi-tags-alphabetical" {
+        check_tags_alpha(resolver, doc_idx, root, rule, mut diags)
+    } else if id == "operation-description" {
+        check_operations_field(mut resolver, doc_idx, root, "description", rule, "Operation \"description\" must be present and non-empty string.", mut diags)
+    } else if id == "operation-operationId" {
+        check_operations_field(mut resolver, doc_idx, root, "operationId", rule, "Operation must have \"operationId\".", mut diags)
+    } else if id == "operation-operationId-unique" {
+        check_opid_unique(mut resolver, doc_idx, root, rule, mut diags)
+    } else if id == "operation-operationId-valid-in-url" {
+        check_opid_url(mut resolver, doc_idx, root, rule, mut diags)
+    } else if id == "operation-parameters" {
+        check_operation_parameters(mut resolver, doc_idx, root, rule, mut diags)
+    } else if id == "operation-success-response" {
+        check_success_response(mut resolver, doc_idx, root, rule, mut diags)
+    } else if id == "operation-tag-defined" {
+        check_tag_defined(mut resolver, doc_idx, root, rule, mut diags)
+    } else if id == "operation-tags" {
+        check_operation_tags(mut resolver, doc_idx, root, rule, mut diags)
+    } else if id == "operation-singular-tag" {
+        check_singular_tag(mut resolver, doc_idx, root, rule, mut diags)
+    } else if id == "path-keys-no-trailing-slash" {
+        check_path_keys(resolver, doc_idx, root, rule, "slash", mut diags)
+    } else if id == "path-not-include-query" {
+        check_path_keys(resolver, doc_idx, root, rule, "query", mut diags)
+    } else if id == "path-declarations-must-exist" {
+        check_path_keys(resolver, doc_idx, root, rule, "empty", mut diags)
+    } else if id == "path-params" {
+        check_path_params(mut resolver, doc_idx, root, rule, mut diags)
+    } else if id == "oas3-api-servers" {
+        check_api_servers(resolver, doc_idx, root, rule, mut diags)
+    } else if id == "oas3-server-trailing-slash" {
+        check_server_urls(resolver, doc_idx, root, rule, "slash", mut diags)
+    } else if id == "oas3-server-not-example.com" {
+        check_server_urls(resolver, doc_idx, root, rule, "example", mut diags)
+    } else if id == "no-$$ref-siblings" {
+        check_ref_siblings(resolver, doc_idx, root, rule, mut diags)
+    } else if id == "duplicated-entry-in-enum" {
+        check_enum_dups(resolver, doc_idx, root, rule, mut diags)
+    } else if id == "typed-enum" {
+        check_typed_enum(resolver, doc_idx, root, ver, rule, mut diags)
+    } else if id == "oas3-unused-component" {
+        check_unused_components(resolver, doc_idx, root, rule, mut diags)
+    }
+}
+
+priv fn catalog() -> Vec<Spec> {
+    [
+        spec("info-contact", "Info object must have \"contact\" object.", .Warn, true, true, true),
+        spec("info-description", "Info \"description\" must be present and non-empty string.", .Warn, true, true, true),
+        spec("info-license", "Info object must have \"license\" object.", .Warn, false, true, true),
+        spec("license-url", "License object must include \"url\".", .Warn, false, true, true),
+        spec("contact-properties", "Contact object must have \"name\", \"url\" and \"email\".", .Warn, false, true, true),
+        spec("openapi-tags", "OpenAPI object must have non-empty \"tags\" array.", .Warn, false, true, true),
+        spec("openapi-tags-uniqueness", "OpenAPI object must not have duplicated tag names.", .Error, true, true, true),
+        spec("openapi-tags-alphabetical", "OpenAPI object must have alphabetical \"tags\".", .Warn, false, true, true),
+        spec("operation-description", "Operation \"description\" must be present and non-empty string.", .Warn, true, true, true),
+        spec("operation-operationId", "Operation must have \"operationId\".", .Warn, true, true, true),
+        spec("operation-operationId-unique", "Every operation must have a unique \"operationId\".", .Error, true, true, true),
+        spec("operation-operationId-valid-in-url", "operationId must not contain characters that are invalid when used in a URL.", .Warn, true, true, true),
+        spec("operation-parameters", "Operation parameters must be unique and non-repeating.", .Warn, true, true, true),
+        spec("operation-success-response", "Operation must have at least one 2xx or 3xx response.", .Warn, true, true, true),
+        spec("operation-tag-defined", "Operation tags must be defined in global tags.", .Warn, true, true, true),
+        spec("operation-tags", "Operation must have non-empty \"tags\" array.", .Warn, true, true, true),
+        spec("operation-singular-tag", "Operation must not have more than a single tag.", .Warn, false, true, true),
+        spec("path-keys-no-trailing-slash", "Path must not end with a slash.", .Warn, true, true, true),
+        spec("path-not-include-query", "Path must not include a query string.", .Warn, true, true, true),
+        spec("path-declarations-must-exist", "Path parameter declarations must not be empty.", .Warn, true, true, true),
+        spec("path-params", "Path parameters must be defined and valid.", .Error, true, true, true),
+        spec("oas3-api-servers", "OpenAPI \"servers\" must be present and non-empty array.", .Warn, true, true, true),
+        spec("oas3-server-trailing-slash", "Server URL must not have a trailing slash.", .Warn, true, true, true),
+        spec("oas3-server-not-example.com", "Server URL must not point at example.com.", .Warn, false, true, true),
+        spec("no-$$ref-siblings", "$$ref must not be placed next to any other properties.", .Error, true, true, false),
+        spec("duplicated-entry-in-enum", "Enum values must not have duplicate entries.", .Warn, true, true, true),
+        spec("typed-enum", "Enum values must respect the specified type.", .Warn, true, true, true),
+        spec("oas3-unused-component", "Potentially unused component has been detected.", .Warn, true, true, true),
+    ]
+}
+
+priv fn spec(id: str, description: str, severity: bloodspec.ruleset.Severity, recommended: bool, oas30: bool, oas31: bool) -> Spec {
+    Spec { id: id.clone(), description: description.clone(), severity, recommended, oas30, oas31 }
+}
+
+struct Op {
+    path: str
+    method: str
+    node: yaml.NodeId
+    ptr: str
+    webhook: bool
+}
+
+priv fn check_truthy_field(resolver: bloodspec.ref.Resolver, doc_idx: u64, root: yaml.NodeId, dotted: str, rule: Enabled, message: str, mut diags: Vec<bloodspec.diag.Diagnostic>) {
+    let loaded = resolver.doc(doc_idx)
+    let walked = walk_dotted(loaded.doc, root, dotted)
+    if !is_truthy_opt(loaded.doc, walked.node) {
+        emit_at(resolver, doc_idx, walked.span, walked.ptr, rule, message, mut diags)
+    }
+}
+
+priv fn check_contact_properties(resolver: bloodspec.ref.Resolver, doc_idx: u64, root: yaml.NodeId, rule: Enabled, mut diags: Vec<bloodspec.diag.Diagnostic>) {
+    let loaded = resolver.doc(doc_idx)
+    if bloodspec.node.get(loaded.doc, root, "info") is .Some(info) {
+        if bloodspec.node.get(loaded.doc, info, "contact") is .Some(contact) {
+            if bloodspec.node.is_map(loaded.doc, contact) {
+                check_required_truthy(resolver, doc_idx, contact, "/info/contact", "name", rule, mut diags)
+                check_required_truthy(resolver, doc_idx, contact, "/info/contact", "url", rule, mut diags)
+                check_required_truthy(resolver, doc_idx, contact, "/info/contact", "email", rule, mut diags)
+            }
+        }
+    }
+}
+
+priv fn check_required_truthy(resolver: bloodspec.ref.Resolver, doc_idx: u64, obj: yaml.NodeId, base: str, field: str, rule: Enabled, mut diags: Vec<bloodspec.diag.Diagnostic>) {
+    let loaded = resolver.doc(doc_idx)
+    let node = bloodspec.node.get(loaded.doc, obj, field)
+    if !is_truthy_opt(loaded.doc, node) {
+        let span = node ?? obj
+        emit_at(resolver, doc_idx, span, bloodspec.ptr.push_token(base, field), rule, "$field must be present and non-empty", mut diags)
+    }
+}
+
+priv fn check_openapi_tags(resolver: bloodspec.ref.Resolver, doc_idx: u64, root: yaml.NodeId, rule: Enabled, mut diags: Vec<bloodspec.diag.Diagnostic>) {
+    let loaded = resolver.doc(doc_idx)
+    if bloodspec.node.get(loaded.doc, root, "tags") is .Some(tags) {
+        if bloodspec.node.is_seq(loaded.doc, tags) && !bloodspec.node.seq_items(loaded.doc, tags).is_empty() {
+            return
+        }
+        emit_at(resolver, doc_idx, tags, "/tags", rule, "OpenAPI object must have non-empty \"tags\" array.", mut diags)
+    } else {
+        emit_at(resolver, doc_idx, root, "", rule, "OpenAPI object must have non-empty \"tags\" array.", mut diags)
+    }
+}
+
+priv fn check_tags_unique(resolver: bloodspec.ref.Resolver, doc_idx: u64, root: yaml.NodeId, rule: Enabled, mut diags: Vec<bloodspec.diag.Diagnostic>) {
+    let loaded = resolver.doc(doc_idx)
+    if bloodspec.node.get(loaded.doc, root, "tags") is .Some(tags) {
+        if bloodspec.node.is_seq(loaded.doc, tags) {
+            let seen: Vec<str> = []
+            let items = bloodspec.node.seq_items(loaded.doc, tags)
+            for i in 0..items.len() {
+                if bloodspec.node.get(loaded.doc, items[i], "name") is .Some(n) {
+                    let name = bloodspec.node.as_str(loaded.doc, n) ?? ""
+                    if seen.contains(name) {
+                        emit_at(resolver, doc_idx, n, index_ptr("/tags", i), rule, "Tag name \"$name\" is duplicated.", mut diags)
+                    } else {
+                        seen.push(name)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn check_tags_alpha(resolver: bloodspec.ref.Resolver, doc_idx: u64, root: yaml.NodeId, rule: Enabled, mut diags: Vec<bloodspec.diag.Diagnostic>) {
+    let loaded = resolver.doc(doc_idx)
+    if bloodspec.node.get(loaded.doc, root, "tags") is .Some(tags) {
+        let outcome = bloodspec.functions.alphabetical(loaded.doc, .Some(tags), .Some("name"))
+        if !outcome.errors.is_empty() {
+            emit_at(resolver, doc_idx, tags, "/tags", rule, "OpenAPI object must have alphabetical \"tags\".", mut diags)
+        }
+    }
+}
+
+priv fn check_operations_field(mut resolver: bloodspec.ref.Resolver, doc_idx: u64, root: yaml.NodeId, field: str, rule: Enabled, message: str, mut diags: Vec<bloodspec.diag.Diagnostic>) -> () needs { std.sys.Fs } {
+    let ops = collect_ops(mut resolver, doc_idx, root)
+    for op in ops {
+        let loaded = resolver.doc(doc_idx)
+        let node = bloodspec.node.get(loaded.doc, op.node, field)
+        if !is_truthy_opt(loaded.doc, node) {
+            emit_at(resolver, doc_idx, node ?? op.node, bloodspec.ptr.push_token(op.ptr, field), rule, message, mut diags)
+        }
+    }
+}
+
+priv fn check_opid_unique(mut resolver: bloodspec.ref.Resolver, doc_idx: u64, root: yaml.NodeId, rule: Enabled, mut diags: Vec<bloodspec.diag.Diagnostic>) -> () needs { std.sys.Fs } {
+    let ops = collect_ops(mut resolver, doc_idx, root)
+    let seen: Vec<str> = []
+    for op in ops {
+        let loaded = resolver.doc(doc_idx)
+        if bloodspec.node.get(loaded.doc, op.node, "operationId") is .Some(n) {
+            let id = bloodspec.node.as_str(loaded.doc, n) ?? ""
+            if seen.contains(id) {
+                emit_at(resolver, doc_idx, n, bloodspec.ptr.push_token(op.ptr, "operationId"), rule, "operationId must be unique.", mut diags)
+            } else {
+                seen.push(id)
+            }
+        }
+    }
+}
+
+priv fn check_opid_url(mut resolver: bloodspec.ref.Resolver, doc_idx: u64, root: yaml.NodeId, rule: Enabled, mut diags: Vec<bloodspec.diag.Diagnostic>) -> () needs { std.sys.Fs } {
+    let ops = collect_ops(mut resolver, doc_idx, root)
+    for op in ops {
+        let loaded = resolver.doc(doc_idx)
+        if bloodspec.node.get(loaded.doc, op.node, "operationId") is .Some(n) {
+            let id = bloodspec.node.as_str(loaded.doc, n) ?? ""
+            if !opid_url_ok(id) {
+                emit_at(resolver, doc_idx, n, bloodspec.ptr.push_token(op.ptr, "operationId"), rule, "operationId must not contain characters that are invalid when used in a URL.", mut diags)
+            }
+        }
+    }
+}
+
+priv fn check_operation_parameters(mut resolver: bloodspec.ref.Resolver, doc_idx: u64, root: yaml.NodeId, rule: Enabled, mut diags: Vec<bloodspec.diag.Diagnostic>) -> () needs { std.sys.Fs } {
+    let ops = collect_ops(mut resolver, doc_idx, root)
+    for op in ops {
+        let loaded = resolver.doc(doc_idx)
+        if bloodspec.node.get(loaded.doc, op.node, "parameters") is .Some(params) {
+            if bloodspec.node.is_seq(loaded.doc, params) {
+                let items = bloodspec.node.seq_items(loaded.doc, params)
+                if items.len() >= 2 {
+                    let seen: Vec<str> = []
+                    for i in 0..items.len() {
+                        let resolved = resolve_node(mut resolver, doc_idx, items[i])
+                        let pdoc = resolver.doc(resolved.doc)
+                        if bloodspec.node.ref_of(loaded.doc, items[i]) is .Some(_) {
+                            continue
+                        }
+                        if bloodspec.node.is_map(pdoc.doc, resolved.node) {
+                            let name = str_field(pdoc.doc, resolved.node, "name")
+                            let inn = str_field(pdoc.doc, resolved.node, "in")
+                            let fp = "$inn-$name"
+                            if seen.contains(fp) {
+                                emit_at(resolver, doc_idx, items[i], index_ptr(bloodspec.ptr.push_token(op.ptr, "parameters"), i), rule, "A parameter in this operation already exposes the same combination of \"name\" and \"in\" values.", mut diags)
+                            } else {
+                                seen.push(fp)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn check_success_response(mut resolver: bloodspec.ref.Resolver, doc_idx: u64, root: yaml.NodeId, rule: Enabled, mut diags: Vec<bloodspec.diag.Diagnostic>) -> () needs { std.sys.Fs } {
+    let ops = collect_ops(mut resolver, doc_idx, root)
+    for op in ops {
+        let loaded = resolver.doc(doc_idx)
+        let ok: bool = false
+        if bloodspec.node.get(loaded.doc, op.node, "responses") is .Some(res) {
+            if bloodspec.node.is_map(loaded.doc, res) {
+                for k in bloodspec.node.map_keys(loaded.doc, res) {
+                    let code = bloodspec.node.as_str(loaded.doc, k) ?? ""
+                    if code == "2XX" || code == "3XX" || is_success_code(code) {
+                        ok = true
+                    }
+                }
+            }
+        }
+        if !ok {
+            emit_at(resolver, doc_idx, op.node, op.ptr, rule, "Operation must define at least a single 2xx or 3xx response", mut diags)
+        }
+    }
+}
+
+priv fn check_tag_defined(mut resolver: bloodspec.ref.Resolver, doc_idx: u64, root: yaml.NodeId, rule: Enabled, mut diags: Vec<bloodspec.diag.Diagnostic>) -> () needs { std.sys.Fs } {
+    let loaded = resolver.doc(doc_idx)
+    let global: Vec<str> = []
+    if bloodspec.node.get(loaded.doc, root, "tags") is .Some(tags) {
+        if bloodspec.node.is_seq(loaded.doc, tags) {
+            for t in bloodspec.node.seq_items(loaded.doc, tags) {
+                if bloodspec.node.get(loaded.doc, t, "name") is .Some(n) {
+                    global.push(bloodspec.node.as_str(loaded.doc, n) ?? "")
+                }
+            }
+        }
+    }
+    let ops = collect_ops(mut resolver, doc_idx, root)
+    for op in ops {
+        let odoc = resolver.doc(doc_idx)
+        if bloodspec.node.get(odoc.doc, op.node, "tags") is .Some(tags) {
+            if bloodspec.node.is_seq(odoc.doc, tags) {
+                let items = bloodspec.node.seq_items(odoc.doc, tags)
+                for i in 0..items.len() {
+                    let name = bloodspec.node.as_str(odoc.doc, items[i]) ?? ""
+                    if !global.contains(name) {
+                        emit_at(resolver, doc_idx, items[i], index_ptr(bloodspec.ptr.push_token(op.ptr, "tags"), i), rule, "Operation tags must be defined in global tags.", mut diags)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn check_operation_tags(mut resolver: bloodspec.ref.Resolver, doc_idx: u64, root: yaml.NodeId, rule: Enabled, mut diags: Vec<bloodspec.diag.Diagnostic>) -> () needs { std.sys.Fs } {
+    let ops = collect_ops(mut resolver, doc_idx, root)
+    for op in ops {
+        let loaded = resolver.doc(doc_idx)
+        let ok: bool = false
+        if bloodspec.node.get(loaded.doc, op.node, "tags") is .Some(tags) {
+            if bloodspec.node.is_seq(loaded.doc, tags) && !bloodspec.node.seq_items(loaded.doc, tags).is_empty() {
+                ok = true
+            }
+        }
+        if !ok {
+            emit_at(resolver, doc_idx, op.node, op.ptr, rule, "Operation must have non-empty \"tags\" array.", mut diags)
+        }
+    }
+}
+
+priv fn check_singular_tag(mut resolver: bloodspec.ref.Resolver, doc_idx: u64, root: yaml.NodeId, rule: Enabled, mut diags: Vec<bloodspec.diag.Diagnostic>) -> () needs { std.sys.Fs } {
+    let ops = collect_ops(mut resolver, doc_idx, root)
+    for op in ops {
+        let loaded = resolver.doc(doc_idx)
+        if bloodspec.node.get(loaded.doc, op.node, "tags") is .Some(tags) {
+            if bloodspec.node.is_seq(loaded.doc, tags) && bloodspec.node.seq_items(loaded.doc, tags).len() > 1 {
+                emit_at(resolver, doc_idx, tags, bloodspec.ptr.push_token(op.ptr, "tags"), rule, "Operation must not have more than a single tag.", mut diags)
+            }
+        }
+    }
+}
+
+priv fn check_path_keys(resolver: bloodspec.ref.Resolver, doc_idx: u64, root: yaml.NodeId, rule: Enabled, kind: str, mut diags: Vec<bloodspec.diag.Diagnostic>) {
+    let loaded = resolver.doc(doc_idx)
+    if bloodspec.node.get(loaded.doc, root, "paths") is .Some(paths) {
+        if bloodspec.node.is_map(loaded.doc, paths) {
+            let keys = bloodspec.node.map_keys(loaded.doc, paths)
+            for k in keys {
+                let name = bloodspec.node.as_str(loaded.doc, k) ?? ""
+                if kind == "slash" && name.len() > 1 && name.ends_with("/") {
+                    emit_at(resolver, doc_idx, k, bloodspec.ptr.push_token("/paths", name), rule, "Path must not end with slash.", mut diags)
+                } else if kind == "query" && name.contains("?") {
+                    emit_at(resolver, doc_idx, k, bloodspec.ptr.push_token("/paths", name), rule, "Path must not include query string.", mut diags)
+                } else if kind == "empty" && name.contains("{}") {
+                    emit_at(resolver, doc_idx, k, bloodspec.ptr.push_token("/paths", name), rule, "Path parameter declarations must not be empty, ex.\"/given/{}\" is invalid.", mut diags)
+                }
+            }
+        }
+    }
+}
+
+priv fn check_path_params(mut resolver: bloodspec.ref.Resolver, doc_idx: u64, root: yaml.NodeId, rule: Enabled, mut diags: Vec<bloodspec.diag.Diagnostic>) -> () needs { std.sys.Fs } {
+    let loaded = resolver.doc(doc_idx)
+    if bloodspec.node.get(loaded.doc, root, "paths") is .None {
+        return
+    }
+    let paths = bloodspec.node.get(loaded.doc, root, "paths") ?? root
+    if !bloodspec.node.is_map(loaded.doc, paths) {
+        return
+    }
+    let keys = bloodspec.node.map_keys(loaded.doc, paths)
+    let vals = bloodspec.node.map_values(loaded.doc, paths)
+    let normalized: Vec<str> = []
+    let originals: Vec<str> = []
+    for i in 0..keys.len() {
+        let path = bloodspec.node.as_str(loaded.doc, keys[i]) ?? ""
+        let item = vals[i]
+        let templ = path_templates(path)
+        let norm = normalize_path(path)
+        if originals.len() > 0 {
+            for j in 0..normalized.len() {
+                if normalized[j] == norm {
+                    emit_at(resolver, doc_idx, keys[i], bloodspec.ptr.push_token("/paths", path), rule, "Paths \"${originals[j]}\" and \"$path\" must not be equivalent.", mut diags)
+                }
+            }
+        }
+        normalized.push(norm)
+        originals.push(path.clone())
+        let seen_t: Vec<str> = []
+        for t in templ {
+            if seen_t.contains(t) {
+                emit_at(resolver, doc_idx, keys[i], bloodspec.ptr.push_token("/paths", path), rule, "Path \"$path\" must not use parameter \"{$t}\" multiple times.", mut diags)
+            } else {
+                seen_t.push(t.clone())
+            }
+        }
+        let top = collect_path_params(mut resolver, doc_idx, item, bloodspec.ptr.push_token("/paths", path), rule, mut diags)
+        if bloodspec.node.is_map(loaded.doc, item) {
+            for mk in bloodspec.node.map_keys(loaded.doc, item) {
+                let method = bloodspec.node.as_str(loaded.doc, mk) ?? ""
+                if is_method(method) {
+                    if bloodspec.node.get(loaded.doc, item, method) is .Some(op) {
+                        let op_ptr = bloodspec.ptr.push_token(bloodspec.ptr.push_token("/paths", path), method)
+                        let op_params = collect_path_params(mut resolver, doc_idx, op, op_ptr, rule, mut diags)
+                        let defined = merge_names(top.names, op_params.names)
+                        for t in templ {
+                            if !defined.contains(t) {
+                                emit_at(resolver, doc_idx, op, op_ptr, rule, "Operation must define parameter \"{$t}\" as expected by path \"$path\".", mut diags)
+                            }
+                        }
+                        for n in defined {
+                            if !templ.contains(n) {
+                                emit_at(resolver, doc_idx, op, op_ptr, rule, "Parameter \"$n\" must be used in path \"$path\".", mut diags)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct PathParamSet {
+    names: Vec<str>
+}
+
+priv fn collect_path_params(mut resolver: bloodspec.ref.Resolver, doc_idx: u64, obj: yaml.NodeId, base_ptr: str, rule: Enabled, mut diags: Vec<bloodspec.diag.Diagnostic>) -> PathParamSet needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    let loaded = resolver.doc(doc_idx)
+    if bloodspec.node.get(loaded.doc, obj, "parameters") is .Some(params) {
+        if bloodspec.node.is_seq(loaded.doc, params) {
+            let items = bloodspec.node.seq_items(loaded.doc, params)
+            for i in 0..items.len() {
+                let resolved = resolve_node(mut resolver, doc_idx, items[i])
+                let pdoc = resolver.doc(resolved.doc)
+                if bloodspec.node.is_map(pdoc.doc, resolved.node) {
+                    let inn = str_field(pdoc.doc, resolved.node, "in")
+                    let name = str_field(pdoc.doc, resolved.node, "name")
+                    if inn == "path" && !name.is_empty() {
+                        let req = bloodspec.node.get(pdoc.doc, resolved.node, "required")
+                        let required: bool = if req is .Some(r) { bloodspec.node.as_bool(pdoc.doc, r) ?? false } else { false }
+                        if !required {
+                            emit_at(resolver, doc_idx, items[i], index_ptr(bloodspec.ptr.push_token(base_ptr, "parameters"), i), rule, "Path parameter \"$name\" must have \"required\" property that is set to \"true\".", mut diags)
+                        }
+                        if names.contains(name) {
+                            emit_at(resolver, doc_idx, items[i], index_ptr(bloodspec.ptr.push_token(base_ptr, "parameters"), i), rule, "Path parameter \"$name\" must not be defined multiple times.", mut diags)
+                        } else {
+                            names.push(name)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    PathParamSet { names }
+}
+
+priv fn check_api_servers(resolver: bloodspec.ref.Resolver, doc_idx: u64, root: yaml.NodeId, rule: Enabled, mut diags: Vec<bloodspec.diag.Diagnostic>) {
+    let loaded = resolver.doc(doc_idx)
+    let ok: bool = false
+    if bloodspec.node.get(loaded.doc, root, "servers") is .Some(servers) {
+        if bloodspec.node.is_seq(loaded.doc, servers) && !bloodspec.node.seq_items(loaded.doc, servers).is_empty() {
+            ok = true
+        }
+    }
+    if !ok {
+        emit_at(resolver, doc_idx, root, "", rule, "OpenAPI \"servers\" must be present and non-empty array.", mut diags)
+    }
+}
+
+priv fn check_server_urls(resolver: bloodspec.ref.Resolver, doc_idx: u64, root: yaml.NodeId, rule: Enabled, kind: str, mut diags: Vec<bloodspec.diag.Diagnostic>) {
+    let loaded = resolver.doc(doc_idx)
+    if bloodspec.node.get(loaded.doc, root, "servers") is .Some(servers) {
+        if bloodspec.node.is_seq(loaded.doc, servers) {
+            let items = bloodspec.node.seq_items(loaded.doc, servers)
+            for i in 0..items.len() {
+                if bloodspec.node.get(loaded.doc, items[i], "url") is .Some(u) {
+                    let url = bloodspec.node.as_str(loaded.doc, u) ?? ""
+                    if kind == "slash" && url.len() > 1 && url.ends_with("/") {
+                        emit_at(resolver, doc_idx, u, bloodspec.ptr.push_token(index_ptr("/servers", i), "url"), rule, "Server URL must not have a trailing slash.", mut diags)
+                    } else if kind == "example" && url.contains("example.com") {
+                        emit_at(resolver, doc_idx, u, bloodspec.ptr.push_token(index_ptr("/servers", i), "url"), rule, "Server URL must not point at example.com.", mut diags)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn check_ref_siblings(resolver: bloodspec.ref.Resolver, doc_idx: u64, root: yaml.NodeId, rule: Enabled, mut diags: Vec<bloodspec.diag.Diagnostic>) {
+    let loaded = resolver.doc(doc_idx)
+    walk_ref_siblings(resolver, doc_idx, loaded.doc, root, "", rule, mut diags)
+}
+
+priv fn walk_ref_siblings(resolver: bloodspec.ref.Resolver, doc_idx: u64, doc: yaml.Doc, node: yaml.NodeId, ptr: str, rule: Enabled, mut diags: Vec<bloodspec.diag.Diagnostic>) {
+    if bloodspec.node.is_map(doc, node) {
+        if bloodspec.node.ref_of(doc, node) is .Some(_) {
+            let keys = bloodspec.node.map_keys(doc, node)
+            if keys.len() > 1 {
+                for k in keys {
+                    let name = bloodspec.node.as_str(doc, k) ?? ""
+                    if name != "$$ref" {
+                        emit_at(resolver, doc_idx, k, bloodspec.ptr.push_token(ptr, name), rule, "$$ref must not be placed next to any other properties", mut diags)
+                    }
+                }
+            }
+        }
+        let keys = bloodspec.node.map_keys(doc, node)
+        let vals = bloodspec.node.map_values(doc, node)
+        for i in 0..keys.len() {
+            let name = bloodspec.node.as_str(doc, keys[i]) ?? ""
+            walk_ref_siblings(resolver, doc_idx, doc, vals[i], bloodspec.ptr.push_token(ptr, name), rule, mut diags)
+        }
+    } else if bloodspec.node.is_seq(doc, node) {
+        let items = bloodspec.node.seq_items(doc, node)
+        for i in 0..items.len() {
+            walk_ref_siblings(resolver, doc_idx, doc, items[i], index_ptr(ptr, i), rule, mut diags)
+        }
+    }
+}
+
+priv fn check_enum_dups(resolver: bloodspec.ref.Resolver, doc_idx: u64, root: yaml.NodeId, rule: Enabled, mut diags: Vec<bloodspec.diag.Diagnostic>) {
+    let loaded = resolver.doc(doc_idx)
+    walk_enums(resolver, doc_idx, loaded.doc, root, "", rule, false, "", mut diags)
+}
+
+priv fn check_typed_enum(resolver: bloodspec.ref.Resolver, doc_idx: u64, root: yaml.NodeId, ver: str, rule: Enabled, mut diags: Vec<bloodspec.diag.Diagnostic>) {
+    let loaded = resolver.doc(doc_idx)
+    walk_enums(resolver, doc_idx, loaded.doc, root, "", rule, true, ver, mut diags)
+}
+
+priv fn walk_enums(resolver: bloodspec.ref.Resolver, doc_idx: u64, doc: yaml.Doc, node: yaml.NodeId, ptr: str, rule: Enabled, typed: bool, ver: str, mut diags: Vec<bloodspec.diag.Diagnostic>) {
+    if bloodspec.node.is_map(doc, node) {
+        if bloodspec.node.get(doc, node, "enum") is .Some(en) {
+            if bloodspec.node.is_seq(doc, en) {
+                if typed {
+                    check_typed_enum_values(resolver, doc_idx, doc, node, en, ptr, ver, rule, mut diags)
+                } else {
+                    check_enum_unique(resolver, doc_idx, doc, en, ptr, rule, mut diags)
+                }
+            }
+        }
+        let keys = bloodspec.node.map_keys(doc, node)
+        let vals = bloodspec.node.map_values(doc, node)
+        for i in 0..keys.len() {
+            let name = bloodspec.node.as_str(doc, keys[i]) ?? ""
+            walk_enums(resolver, doc_idx, doc, vals[i], bloodspec.ptr.push_token(ptr, name), rule, typed, ver, mut diags)
+        }
+    } else if bloodspec.node.is_seq(doc, node) {
+        let items = bloodspec.node.seq_items(doc, node)
+        for i in 0..items.len() {
+            walk_enums(resolver, doc_idx, doc, items[i], index_ptr(ptr, i), rule, typed, ver, mut diags)
+        }
+    }
+}
+
+priv fn check_enum_unique(resolver: bloodspec.ref.Resolver, doc_idx: u64, doc: yaml.Doc, en: yaml.NodeId, ptr: str, rule: Enabled, mut diags: Vec<bloodspec.diag.Diagnostic>) {
+    let items = bloodspec.node.seq_items(doc, en)
+    for i in 0..items.len() {
+        let dup: bool = false
+        for j in 0..i {
+            if bloodspec.node.equal(doc, items[i], doc, items[j]) {
+                dup = true
+            }
+        }
+        if dup {
+            emit_at(resolver, doc_idx, items[i], index_ptr(bloodspec.ptr.push_token(ptr, "enum"), i), rule, "Enum values must not have duplicate entry.", mut diags)
+        }
+    }
+}
+
+priv fn check_typed_enum_values(resolver: bloodspec.ref.Resolver, doc_idx: u64, doc: yaml.Doc, schema: yaml.NodeId, en: yaml.NodeId, ptr: str, ver: str, rule: Enabled, mut diags: Vec<bloodspec.diag.Diagnostic>) {
+    if bloodspec.node.get(doc, schema, "type") is .None {
+        return
+    }
+    let types = schema_types(doc, schema, ver)
+    if types.is_empty() {
+        return
+    }
+    let items = bloodspec.node.seq_items(doc, en)
+    for i in 0..items.len() {
+        let vt = value_type(doc, items[i], types.contains("integer"))
+        if !types.contains(vt) && !(vt == "integer" && types.contains("number")) {
+            emit_at(resolver, doc_idx, items[i], index_ptr(bloodspec.ptr.push_token(ptr, "enum"), i), rule, "Enum value must match the specified type.", mut diags)
+        }
+    }
+}
+
+priv fn schema_types(doc: yaml.Doc, schema: yaml.NodeId, ver: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if bloodspec.node.get(doc, schema, "type") is .Some(t) {
+        if bloodspec.node.as_str(doc, t) is .Some(s) {
+            out.push(s)
+        } else if bloodspec.node.is_seq(doc, t) {
+            for it in bloodspec.node.seq_items(doc, t) {
+                out.push(bloodspec.node.as_str(doc, it) ?? "")
+            }
+        }
+    }
+    if ver == "3.0" {
+        if bloodspec.node.get(doc, schema, "nullable") is .Some(n) {
+            if bloodspec.node.as_bool(doc, n) ?? false {
+                if !out.contains("null") {
+                    out.push("null")
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn value_type(doc: yaml.Doc, id: yaml.NodeId, want_integer: bool) -> str {
+    let t = bloodspec.node.json_type(doc, id)
+    if t == "number" && want_integer && bloodspec.node.is_integer(doc, id) {
+        "integer"
+    } else if t == "integer" && !want_integer {
+        "number"
+    } else {
+        t
+    }
+}
+
+priv fn check_unused_components(resolver: bloodspec.ref.Resolver, doc_idx: u64, root: yaml.NodeId, rule: Enabled, mut diags: Vec<bloodspec.diag.Diagnostic>) {
+    let loaded = resolver.doc(doc_idx)
+    if bloodspec.node.get(loaded.doc, root, "components") is .None {
+        return
+    }
+    let comps = bloodspec.node.get(loaded.doc, root, "components") ?? root
+    if !bloodspec.node.is_map(loaded.doc, comps) {
+        return
+    }
+    let refs = collect_refs(loaded.doc, root)
+    let kinds: Vec<str> = ["schemas", "responses", "parameters", "examples", "requestBodies", "headers", "links", "callbacks"]
+    for kind in kinds {
+        if bloodspec.node.get(loaded.doc, comps, kind) is .Some(group) {
+            if bloodspec.node.is_map(loaded.doc, group) {
+                for k in bloodspec.node.map_keys(loaded.doc, group) {
+                    let name = bloodspec.node.as_str(loaded.doc, k) ?? ""
+                    if !component_referenced(refs, kind, name) {
+                        emit_at(resolver, doc_idx, k, bloodspec.ptr.push_token(bloodspec.ptr.push_token("/components", kind), name), rule, "Potentially unused component has been detected.", mut diags)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn component_referenced(refs: Vec<str>, kind: str, name: str) -> bool {
+    let found: bool = false
+    for raw in refs {
+        if ref_targets_component(raw, kind, name) {
+            found = true
+        }
+    }
+    found
+}
+
+priv fn ref_targets_component(raw: str, kind: str, name: str) -> bool {
+    let fragment = if raw.starts_with("#") { raw.clone() } else { "#$raw" }
+    try {
+        let pointer = bloodspec.ptr.parse_fragment(fragment)?
+        pointer.tokens.len() >= 3 && pointer.tokens[0] == "components" && pointer.tokens[1] == kind && pointer.tokens[2] == name
+    } catch {
+        bloodspec.ptr.PtrError.Invalid { .. } => false,
+        bloodspec.ptr.PtrError.Missing { .. } => false,
+    }
+}
+
+priv fn collect_refs(doc: yaml.Doc, node: yaml.NodeId) -> Vec<str> {
+    let out: Vec<str> = []
+    collect_refs_into(doc, node, mut out)
+    out
+}
+
+priv fn collect_refs_into(doc: yaml.Doc, node: yaml.NodeId, mut out: Vec<str>) {
+    if bloodspec.node.is_map(doc, node) {
+        if bloodspec.node.ref_of(doc, node) is .Some(raw) {
+            if !out.contains(raw) {
+                out.push(raw)
+            }
+        }
+        for v in bloodspec.node.map_values(doc, node) {
+            collect_refs_into(doc, v, mut out)
+        }
+    } else if bloodspec.node.is_seq(doc, node) {
+        for it in bloodspec.node.seq_items(doc, node) {
+            collect_refs_into(doc, it, mut out)
+        }
+    }
+}
+
+priv fn collect_ops(mut resolver: bloodspec.ref.Resolver, doc_idx: u64, root: yaml.NodeId) -> Vec<Op> needs { std.sys.Fs } {
+    let out: Vec<Op> = []
+    collect_ops_from(mut resolver, doc_idx, root, "paths", false, mut out)
+    collect_ops_from(mut resolver, doc_idx, root, "webhooks", true, mut out)
+    out
+}
+
+priv fn collect_ops_from(mut resolver: bloodspec.ref.Resolver, doc_idx: u64, root: yaml.NodeId, field: str, webhook: bool, mut out: Vec<Op>) -> () needs { std.sys.Fs } {
+    let loaded = resolver.doc(doc_idx)
+    if bloodspec.node.get(loaded.doc, root, field) is .Some(paths) {
+        if bloodspec.node.is_map(loaded.doc, paths) {
+            let keys = bloodspec.node.map_keys(loaded.doc, paths)
+            let vals = bloodspec.node.map_values(loaded.doc, paths)
+            for i in 0..keys.len() {
+                let path = bloodspec.node.as_str(loaded.doc, keys[i]) ?? ""
+                let item_res = resolve_node(mut resolver, doc_idx, vals[i])
+                let idoc = resolver.doc(item_res.doc)
+                if bloodspec.node.is_map(idoc.doc, item_res.node) {
+                    for mk in bloodspec.node.map_keys(idoc.doc, item_res.node) {
+                        let method = bloodspec.node.as_str(idoc.doc, mk) ?? ""
+                        if is_method(method) {
+                            if bloodspec.node.get(idoc.doc, item_res.node, method) is .Some(op) {
+                                let op_res = resolve_node(mut resolver, item_res.doc, op)
+                                let base = bloodspec.ptr.push_token("/$field", path)
+                                out.push(Op {
+                                    path: path.clone(),
+                                    method: method.clone(),
+                                    node: op_res.node,
+                                    ptr: bloodspec.ptr.push_token(base, method),
+                                    webhook,
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@derive(Copy) struct ResolvedNode {
+    doc: u64
+    node: yaml.NodeId
+}
+
+priv fn resolve_node(mut resolver: bloodspec.ref.Resolver, doc_idx: u64, node: yaml.NodeId) -> ResolvedNode needs { std.sys.Fs } {
+    let loaded = resolver.doc(doc_idx)
+    if bloodspec.node.ref_of(loaded.doc, node) is .Some(raw) {
+        resolver.reset_stack()
+        try {
+            let t = resolver.resolve(doc_idx, raw)?
+            let d = resolver.deref(t)?
+            ResolvedNode { doc: d.doc, node: d.node }
+        } catch {
+            bloodspec.ref.RefError.InvalidPointer { .. } => ResolvedNode { doc: doc_idx, node },
+            bloodspec.ref.RefError.Unresolved { .. } => ResolvedNode { doc: doc_idx, node },
+            bloodspec.ref.RefError.Cycle { .. } => ResolvedNode { doc: doc_idx, node },
+            bloodspec.ref.RefError.Remote { .. } => ResolvedNode { doc: doc_idx, node },
+            bloodspec.ref.RefError.Load { .. } => ResolvedNode { doc: doc_idx, node },
+            bloodspec.ref.RefError.Depth => ResolvedNode { doc: doc_idx, node },
+            bloodspec.ref.RefError.Expansion => ResolvedNode { doc: doc_idx, node },
+        }
+    } else {
+        ResolvedNode { doc: doc_idx, node: bloodspec.node.resolved(loaded.doc, node) }
+    }
+}
+
+struct Walked {
+    node: Option<yaml.NodeId>
+    span: yaml.NodeId
+    ptr: str
+}
+
+priv fn walk_dotted(doc: yaml.Doc, root: yaml.NodeId, dotted: str) -> Walked {
+    let parts = dotted.split(".")
+    let cur = root
+    let span = root
+    let ptr: str = ""
+    for p in parts {
+        ptr = bloodspec.ptr.push_token(ptr, p)
+        if bloodspec.node.get(doc, cur, p) is .Some(n) {
+            cur = n
+            span = n
+        } else {
+            return Walked { node: .None, span, ptr }
+        }
+    }
+    Walked { node: .Some(cur), span, ptr }
+}
+
+priv fn emit_at(resolver: bloodspec.ref.Resolver, doc_idx: u64, id: yaml.NodeId, json_ptr: str, rule: Enabled, message: str, mut diags: Vec<bloodspec.diag.Diagnostic>) {
+    let loaded = resolver.doc(doc_idx)
+    let offsets = resolver.offsets[doc_idx].clone()
+    let loc = bloodspec.node.loc_of(loaded, offsets, id)
+    let end = bloodspec.node.loc_end_of(loaded, offsets, id)
+    diags.push(bloodspec.diag.Diagnostic {
+        path: loaded.path.clone(),
+        line: loc.line,
+        col: loc.col,
+        code: rule.id.clone(),
+        message: message.clone(),
+        severity: rule.severity.name(),
+        json_ptr: json_ptr.clone(),
+        end_line: end.line,
+        end_col: end.col,
+        description: rule.description.clone(),
+    })
+}
+
+priv fn is_truthy_opt(doc: yaml.Doc, node: Option<yaml.NodeId>) -> bool {
+    bloodspec.functions.truthy(doc, node).errors.is_empty()
+}
+
+priv fn str_field(doc: yaml.Doc, node: yaml.NodeId, key: str) -> str {
+    if bloodspec.node.get(doc, node, key) is .Some(v) {
+        bloodspec.node.as_str(doc, v) ?? ""
+    } else {
+        ""
+    }
+}
+
+priv fn index_ptr(base: str, i: u64) -> str {
+    let out: str = base.clone()
+    out.push("/")
+    std.text.push_u64(mut out, i)
+    out
+}
+
+priv fn is_method(name: str) -> bool {
+    name == "get" || name == "put" || name == "post" || name == "delete" || name == "options" || name == "head" || name == "patch" || name == "trace"
+}
+
+priv fn is_success_code(code: str) -> bool {
+    if code.len() != 3 {
+        false
+    } else {
+        let a: u8 = code.byte(0)
+        a == '2' || a == '3'
+    }
+}
+
+priv fn opid_url_ok(id: str) -> bool {
+    let ok: bool = true
+    for i in 0..id.len() {
+        let b: u8 = id.byte(i)
+        if !opid_char(b) {
+            ok = false
+        }
+    }
+    ok
+}
+
+priv fn opid_char(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '.' || b == '_' || b == '~' || b == ':' || b == '/' || b == '?' || b == '#' || b == '[' || b == ']' || b == '@' || b == '!' || b == '$' || b == '&' || b == '\'' || b == '(' || b == ')' || b == '*' || b == '+' || b == ',' || b == ';' || b == '='
+}
+
+priv fn path_templates(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    let n: u64 = path.len()
+    while i < n {
+        if path.byte(i) == '{' {
+            let start = i + 1
+            let j = start
+            while j < n && path.byte(j) != '}' {
+                j += 1
+            }
+            if j < n && j > start {
+                out.push(path[start..j].clone())
+            }
+            i = if j < n { j + 1 } else { n }
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn normalize_path(path: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    let n: u64 = path.len()
+    while i < n {
+        if path.byte(i) == '{' {
+            out.push("%")
+            while i < n && path.byte(i) != '}' {
+                i += 1
+            }
+            if i < n {
+                i += 1
+            }
+        } else if path.is_char_boundary(i) {
+            let decoded = std.text.decode_char(path, i)
+            out.push(path[i..i + decoded.len])
+            i += decoded.len
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn merge_names(a: Vec<str>, b: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in a {
+        if !out.contains(n) {
+            out.push(n.clone())
+        }
+    }
+    for n in b {
+        if !out.contains(n) {
+            out.push(n.clone())
+        }
+    }
+    out
+}
+

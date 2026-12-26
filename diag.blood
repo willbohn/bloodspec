@@ -19,6 +19,24 @@ pub struct Diagnostic {
     pub code: str,
     pub message: str,
     pub severity: str = "error",
+    pub json_ptr: str = "",
+    pub end_line: u64 = 0,
+    pub end_col: u64 = 0,
+    pub description: str = "",
+}
+
+/// SARIF `artifactLocation.uri` for a diagnostic path.
+pub fn artifact_uri(path: str) -> str {
+    if path == "-" || path == "<stdin>" {
+        "<stdin>"
+    } else {
+        let out = path.replace("\\", "/")
+        if out.starts_with("./") {
+            out[2..].clone()
+        } else {
+            out
+        }
+    }
 }
 
 /// Builds a diagnostic from a typed load failure.
@@ -85,29 +103,92 @@ priv fn render_json(diags: Vec<Diagnostic>) -> str {
 }
 
 priv fn render_sarif(diags: Vec<Diagnostic>) -> str {
+    let rules = collect_rules(diags)
     let out: str = "{\"$$schema\":\"https://json.schemastore.org/sarif-2.1.0.json\",\"version\":\"2.1.0\",\"runs\":[{\"tool\":{\"driver\":{\"name\":"
     push_json_str(mut out, TOOL_NAME)
     out.push(",\"version\":")
     push_json_str(mut out, VERSION)
-    out.push("}},\"results\":[")
+    out.push(",\"informationUri\":\"https://github.com/willbohn/bloodspec\",\"rules\":[")
+    let r: u64 = 0
+    for rule in rules {
+        if r > 0 {
+            out.push(",")
+        }
+        out.push("{\"id\":")
+        push_json_str(mut out, rule.id)
+        out.push(",\"shortDescription\":{\"text\":")
+        push_json_str(mut out, rule.short)
+        out.push("}")
+        if !rule.full.is_empty() {
+            out.push(",\"fullDescription\":{\"text\":")
+            push_json_str(mut out, rule.full)
+            out.push("}")
+        }
+        out.push(",\"defaultConfiguration\":{\"level\":")
+        push_json_str(mut out, bloodspec.report.sarif_level(rule.severity))
+        out.push("}}")
+        r += 1
+    }
+    out.push("]}},\"results\":[")
     let i: u64 = 0
     for d in diags {
         if i > 0 {
             out.push(",")
         }
+        let start_line: u64 = if d.line < 1 { 1 } else { d.line }
+        let start_col: u64 = if d.col < 1 { 1 } else { d.col }
         out.push("{\"ruleId\":")
         push_json_str(mut out, d.code)
+        out.push(",\"ruleIndex\":${rule_index(rules, d.code)}")
         out.push(",\"level\":")
         push_json_str(mut out, bloodspec.report.sarif_level(d.severity))
         out.push(",\"message\":{\"text\":")
         push_json_str(mut out, d.message)
         out.push("},\"locations\":[{\"physicalLocation\":{\"artifactLocation\":{\"uri\":")
-        push_json_str(mut out, d.path)
-        out.push("},\"region\":{\"startLine\":${d.line},\"startColumn\":${d.col}}}}]}")
+        push_json_str(mut out, artifact_uri(d.path))
+        out.push("},\"region\":{\"startLine\":${start_line},\"startColumn\":${start_col}")
+        if d.end_line >= 1 && d.end_col >= 1 {
+            out.push(",\"endLine\":${d.end_line},\"endColumn\":${d.end_col}")
+        }
+        out.push("}}}],\"properties\":{\"path\":")
+        push_json_str(mut out, d.json_ptr)
+        out.push("}}")
         i += 1
     }
     out.push("]}]}\n")
     out
+}
+
+struct RuleDesc {
+    id: str
+    short: str
+    full: str
+    severity: str
+}
+
+priv fn collect_rules(diags: Vec<Diagnostic>) -> Vec<RuleDesc> {
+    let out: Vec<RuleDesc> = []
+    for d in diags {
+        if rule_index_opt(out, d.code) is .None {
+            let short = if !d.description.is_empty() { d.description.clone() } else { d.message.clone() }
+            let full = d.description.clone()
+            out.push(RuleDesc { id: d.code.clone(), short, full, severity: d.severity.clone() })
+        }
+    }
+    out
+}
+
+priv fn rule_index(rules: Vec<RuleDesc>, id: str) -> u64 {
+    rule_index_opt(rules, id) ?? 0
+}
+
+priv fn rule_index_opt(rules: Vec<RuleDesc>, id: str) -> Option<u64> {
+    for i in 0..rules.len() {
+        if rules[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
 }
 
 priv fn push_json_str(mut out: str, s: str) {

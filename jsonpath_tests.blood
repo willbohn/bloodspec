@@ -195,6 +195,20 @@ test "resolved descent revisits shared ref targets" {
     }
 }
 
+test "resolved descent stops on a circular ref" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let src = "A:\n  $$ref: '#/B'\n  description: from-a\nB:\n  $$ref: '#/A'\n  description: from-b\n"
+        let loaded = load_src(src)?
+        let r = bloodspec.ref.Resolver.new()?
+        let idx = r.add_doc(move loaded)
+        let named = eval_resolved(mut r, idx, parse("$..description")?, true)
+        assert named.len() >= 1
+        let wild = eval_resolved(mut r, idx, parse("$..*")?, true)
+        assert wild.len() >= 1
+        assert wild.len() < 1000
+    }
+}
+
 test "resolved filter traverses refs" {
     provide { std.sys.MemFs, std.sys.Random.Fixed } {
         let src = "items:\n  - $$ref: '#/defs/Pet'\ndefs:\n  Pet:\n    type: object\n"

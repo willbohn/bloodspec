@@ -13,6 +13,8 @@ pub enum Cli {
         format: str,
         @cli.Command(long: "fail-severity", default: "error", help: "error, warn, info, or hint")
         fail_severity: str,
+        @cli.Command(long: "no-validate", help: "Skip structural validation")
+        no_validate: bool,
         @cli.Command(positional: true, help: "Spec files, or - for stdin")
         paths: Vec<str>,
     }
@@ -39,7 +41,7 @@ pub fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Rando
     try {
         let cmd = cli.parse<Cli>(std.os.args())?
         match cmd {
-            .Lint { ruleset, format, fail_severity, paths } => bloodspec.cli.run_lint(ruleset, format, fail_severity, paths)?,
+            .Lint { ruleset, format, fail_severity, no_validate, paths } => bloodspec.cli.run_lint(ruleset, format, fail_severity, no_validate, paths)?,
             .Validate { schema, format, paths } => run_validate(schema, format, paths)?,
         }
     } catch {
