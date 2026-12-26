@@ -192,13 +192,15 @@ pub fn bench_lint(mut b: std.perf.Bencher) -> u64 {
                 return 0
             },
         }
+        std.sys.Env.Test.push_arg("lint")
+        std.sys.Env.Test.push_arg("--fail-severity")
+        std.sys.Env.Test.push_arg("hint")
+        std.sys.Env.Test.push_arg("bench.yaml")
         let acc: u64 = 0
         while b.step() {
-            std.sys.Env.Test.push_arg("lint")
-            std.sys.Env.Test.push_arg("--fail-severity")
-            std.sys.Env.Test.push_arg("hint")
-            std.sys.Env.Test.push_arg("bench.yaml")
-            acc = run().to_u64()
+            let code = run()
+            assert code == 0 || code == 1
+            acc = code.to_u64()
         }
         acc.black_box()
     }

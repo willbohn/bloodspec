@@ -163,6 +163,10 @@ for entry in "${SPECS_LIST[@]}"; do
     run_capture "$OUT/${name}.spectral.matched.json" $spectral_matched
     blood_n="$(json_count "$OUT/${name}.bloodspec.matched.json")"
     spectral_n="$(json_count "$OUT/${name}.spectral.matched.json")"
+    if [[ "$blood_n" != "$spectral_n" ]]; then
+        echo "matched finding-count mismatch on $name: bloodspec=$blood_n spectral=$spectral_n" >&2
+        exit 1
+    fi
 
     blood_rss="$(rss_kb $blood_matched)"
     spectral_rss="$(rss_kb $spectral_matched)"
