@@ -1,0 +1,144 @@
+namespace bloodspec.jsonpath
+
+priv fn load_src(src: str) -> bloodspec.load.LoadedDoc fails { bloodspec.load.LoadError } {
+    bloodspec.load.load_bytes_with("t.yaml", src, bloodspec.load.default_options())?
+}
+
+priv fn hits_for(src: str, expr: str) -> Vec<Hit> fails { bloodspec.load.LoadError, PathError } {
+    let loaded = load_src(src)?
+    let q = parse(expr)?
+    eval_doc(loaded, q)
+}
+
+priv fn paths_of(hits: Vec<Hit>) -> Vec<str> {
+    let out: Vec<str> = []
+    for h in hits {
+        out.push(h.json_path.clone())
+    }
+    out
+}
+
+test "root dollar matches the document" {
+    let hits = hits_for("a: 1\n", "$")?
+    assert hits.len() == 1
+    assert hits[0].json_path == "$"
+    assert hits[0].line == 1
+}
+
+test "dot and hyphen properties" {
+    let hits = hits_for("foo: 1\nfoo-bar: 2\n", "$.foo-bar")?
+    assert hits.len() == 1
+    assert hits[0].json_path == "$.foo-bar"
+}
+
+test "bracket properties with escapes and special keys" {
+    let src = "\"foo.bar\": 1\n\"a/b\": 2\n\"$$id\": 3\n\"has space\": 4\n\"q'z\": 5\n"
+    assert hits_for(src, "$['foo.bar']")?.len() == 1
+    assert hits_for(src, "$[\"a/b\"]")?.len() == 1
+    assert hits_for(src, "$['$$id']")?.len() == 1
+    assert hits_for(src, "$['has space']")?.len() == 1
+    assert hits_for(src, "$['q\\'z']")?.len() == 1
+}
+
+test "wildcards on maps and sequences" {
+    let src = "paths:\n  /a: 1\n  /b: 2\ntags:\n  - x\n  - y\n"
+    assert hits_for(src, "$.paths.*")?.len() == 2
+    assert hits_for(src, "$.tags[*]")?.len() == 2
+}
+
+test "array index and negative index" {
+    let src = "xs: [10, 20, 30]\n"
+    let a = hits_for(src, "$.xs[0]")?
+    let b = hits_for(src, "$.xs[-1]")?
+    assert a.len() == 1
+    assert b.len() == 1
+    assert a[0].json_path == "$.xs[0]"
+    assert b[0].json_path == "$.xs[2]"
+}
+
+test "array slice" {
+    let src = "xs: [10, 20, 30, 40]\n"
+    let hits = hits_for(src, "$.xs[1:3]")?
+    assert hits.len() == 2
+    assert hits[0].json_path == "$.xs[1]"
+    assert hits[1].json_path == "$.xs[2]"
+}
+
+test "recursive descent property and wildcard" {
+    let src = "a:\n  name: one\n  b:\n    name: two\n"
+    let named = hits_for(src, "$..name")?
+    assert named.len() == 2
+    let wild = hits_for(src, "$..*")?
+    assert wild.len() >= 4
+}
+
+test "unions of keys and indexes" {
+    let src = "a: 1\nb: 2\nc: 3\nxs: [9, 8, 7]\n"
+    assert hits_for(src, "$['a','b']")?.len() == 2
+    assert hits_for(src, "$.xs[0,2]")?.len() == 2
+}
+
+test "key selector yields the mapping key node" {
+    let src = "paths:\n  /health: 1\n  /pets: 2\n"
+    let hits = hits_for(src, "$.paths.*~")?
+    assert hits.len() == 2
+    assert hits[0].is_key
+    assert hits[0].key_name == "/health" || hits[1].key_name == "/health"
+    assert hits[0].json_path.ends_with("~")
+    assert hits[0].line >= 1
+}
+
+test "filter equality and inequality" {
+    let src = "params:\n  - in: path\n    name: id\n  - in: query\n    name: q\n"
+    let path_hits = hits_for(src, "$.params[?(@.in == 'path')]")?
+    let not_body = hits_for(src, "$.params[?(@.in != 'body')]")?
+    assert path_hits.len() == 1
+    assert not_body.len() == 2
+}
+
+test "filter truthy property and boolean combinators" {
+    let src = "ops:\n  - deprecated: true\n    a: 1\n    b: 1\n  - deprecated: false\n    a: 1\n  - a: 1\n    b: 0\n"
+    assert hits_for(src, "$.ops[?(@.deprecated)]")?.len() == 1
+    assert hits_for(src, "$.ops[?(@.a && @.b)]")?.len() == 1
+    assert hits_for(src, "$.ops[?(@.a || @.b)]")?.len() == 3
+}
+
+test "filter at-property equality" {
+    let src = "get: 1\npost: 2\nparameters: 3\n"
+    assert hits_for(src, "$[?(@property == 'get')]")?.len() == 1
+    assert hits_for(src, "$[?(@property != 'parameters')]")?.len() == 2
+}
+
+test "malformed expressions are typed parse errors" {
+    let failed: bool = false
+    try {
+        let _ = parse("paths")?
+    } catch {
+        PathError.Invalid { msg, offset } => {
+            failed = msg.contains("'$'") && offset == 0
+        },
+    }
+    assert failed
+    let unclosed: bool = false
+    try {
+        let _ = parse("$[")?
+    } catch {
+        PathError.Invalid { .. } => {
+            unclosed = true
+        },
+    }
+    assert unclosed
+    let bad_filter: bool = false
+    try {
+        let _ = parse("$[?(@.in = 'path')]")?
+    } catch {
+        PathError.Invalid { .. } => {
+            bad_filter = true
+        },
+    }
+    assert bad_filter
+}
+
+test "missing properties yield no matches" {
+    assert hits_for("a: 1\n", "$.missing")?.is_empty()
+}

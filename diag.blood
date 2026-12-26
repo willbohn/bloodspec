@@ -11,13 +11,14 @@ pub const TOOL_NAME: str = "bloodspec"
     Sarif
 }
 
-/// One reported load or parse problem.
+/// One reported load, validation, or rule problem.
 pub struct Diagnostic {
     pub path: str,
     pub line: u64,
     pub col: u64,
     pub code: str,
     pub message: str,
+    pub severity: str = "error",
 }
 
 /// Builds a diagnostic from a typed load failure.
@@ -56,7 +57,7 @@ pub fn render(format: Format, diags: Vec<Diagnostic>) -> str {
 priv fn render_text(diags: Vec<Diagnostic>) -> str {
     let out: str = ""
     for d in diags {
-        out.push("${d.path}:${d.line}:${d.col}: error[${d.code}]: ${d.message}\n")
+        out.push("${d.path}:${d.line}:${d.col}: ${d.severity}[${d.code}]: ${d.message}\n")
     }
     out
 }
@@ -74,6 +75,8 @@ priv fn render_json(diags: Vec<Diagnostic>) -> str {
         push_json_str(mut out, d.code)
         out.push(",\"message\":")
         push_json_str(mut out, d.message)
+        out.push(",\"severity\":")
+        push_json_str(mut out, d.severity)
         out.push("}")
         i += 1
     }
@@ -94,7 +97,9 @@ priv fn render_sarif(diags: Vec<Diagnostic>) -> str {
         }
         out.push("{\"ruleId\":")
         push_json_str(mut out, d.code)
-        out.push(",\"level\":\"error\",\"message\":{\"text\":")
+        out.push(",\"level\":")
+        push_json_str(mut out, bloodspec.report.sarif_level(d.severity))
+        out.push(",\"message\":{\"text\":")
         push_json_str(mut out, d.message)
         out.push("},\"locations\":[{\"physicalLocation\":{\"artifactLocation\":{\"uri\":")
         push_json_str(mut out, d.path)

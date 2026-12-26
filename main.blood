@@ -11,6 +11,8 @@ pub enum Cli {
         ruleset: Option<str>,
         @cli.Command(long: "format", default: "text", help: "text, json, or sarif")
         format: str,
+        @cli.Command(long: "fail-severity", default: "error", help: "error, warn, info, or hint")
+        fail_severity: str,
         @cli.Command(positional: true, help: "Spec files, or - for stdin")
         paths: Vec<str>,
     }
@@ -37,34 +39,13 @@ pub fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Rando
     try {
         let cmd = cli.parse<Cli>(std.os.args())?
         match cmd {
-            .Lint { ruleset, format, paths } => run_lint(ruleset, format, paths)?,
+            .Lint { ruleset, format, fail_severity, paths } => bloodspec.cli.run_lint(ruleset, format, fail_severity, paths)?,
             .Validate { schema, format, paths } => run_validate(schema, format, paths)?,
         }
     } catch {
         std.sys.IoError { .. } => 1,
         u => cli.report(u),
     }
-}
-
-priv fn run_lint(ruleset: Option<str>, format_name: str, paths: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { std.sys.IoError } {
-    if paths.is_empty() {
-        std.sys.Stdio.eprintln("error: lint requires at least one path")
-        std.sys.Stdio.eprintln("Usage: bloodspec lint <path...> [--ruleset <file>] [--format text|json|sarif]")
-        return 2
-    }
-    let .Some(format) = bloodspec.diag.parse_format(format_name) else {
-        std.sys.Stdio.eprintln("error: unknown format '$format_name' (expected text, json, or sarif)")
-        return 2
-    }
-    if reject_dup_stdin(paths) {
-        return 2
-    }
-    let diags: Vec<bloodspec.diag.Diagnostic> = []
-    if ruleset is .Some(rules_path) {
-        load_only(rules_path, mut diags)
-    }
-    validate_paths(paths, mut diags)?
-    finish(format, diags)?
 }
 
 priv fn run_validate(schema: Option<str>, format_name: str, paths: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { std.sys.IoError } {
@@ -143,14 +124,6 @@ priv fn load_input(path: str) -> bloodspec.load.LoadedDoc needs { std.sys.Fs, st
         bloodspec.load.load_stdin()?
     } else {
         bloodspec.load.load_path(path)?
-    }
-}
-
-priv fn load_only(path: str, mut diags: Vec<bloodspec.diag.Diagnostic>) -> () needs { std.sys.Fs, std.sys.Stdio } {
-    try {
-        let _ = load_input(path)?
-    } catch {
-        err => diags.push(bloodspec.diag.from_load_error(err)),
     }
 }
 

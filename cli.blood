@@ -1,0 +1,217 @@
+/// Lint command: structural checks plus optional custom YAML rulesets.
+namespace bloodspec.cli
+
+/// Runs `bloodspec lint` and returns the process exit code.
+pub fn run_lint(ruleset: Option<str>, format_name: str, fail_severity_name: str, paths: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { std.sys.IoError } {
+    if paths.is_empty() {
+        std.sys.Stdio.eprintln("error: lint requires at least one path")
+        std.sys.Stdio.eprintln("Usage: bloodspec lint <path...> [--ruleset <file>] [--format text|json|sarif] [--fail-severity error|warn|info|hint]")
+        return 2
+    }
+    let .Some(format) = bloodspec.diag.parse_format(format_name) else {
+        std.sys.Stdio.eprintln("error: unknown format '$format_name' (expected text, json, or sarif)")
+        return 2
+    }
+    let .Some(fail_sev) = bloodspec.ruleset.parse_fail_severity(fail_severity_name) else {
+        std.sys.Stdio.eprintln("error: unknown fail-severity '$fail_severity_name' (expected error, warn, info, or hint)")
+        return 2
+    }
+    if reject_dup_stdin(paths) {
+        return 2
+    }
+    let diags: Vec<bloodspec.diag.Diagnostic> = []
+    let rules: Option<bloodspec.ruleset.Ruleset> = .None
+    if ruleset is .Some(rules_path) {
+        try {
+            rules = .Some(bloodspec.ruleset.load_path(rules_path)?)
+        } catch {
+            err => {
+                diags.push(bloodspec.report.from_ruleset_error(err))
+                let rendered = bloodspec.diag.render(format, diags)
+                if !rendered.is_empty() {
+                    std.sys.Stdio.write_out(rendered)?
+                }
+                return 2
+            },
+        }
+    }
+    for p in paths {
+        try {
+            let loaded = load_input(p)?
+            let resolver = bloodspec.ref.Resolver.new()?
+            let idx = resolver.add_doc(loaded)
+            bloodspec.check.validate_doc(mut resolver, idx, mut diags)
+            if rules is .Some(rs) {
+                apply_ruleset(mut resolver, idx, rs, mut diags)
+            }
+        } catch {
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+            load_err => diags.push(bloodspec.diag.from_load_error(load_err)),
+        }
+    }
+    let rendered = bloodspec.diag.render(format, diags)
+    if !rendered.is_empty() {
+        std.sys.Stdio.write_out(rendered)?
+    }
+    if bloodspec.report.should_fail(diags, fail_sev.name()) { 1 } else { 0 }
+}
+
+priv fn apply_ruleset(mut resolver: bloodspec.ref.Resolver, doc_idx: u64, ruleset: bloodspec.ruleset.Ruleset, mut diags: Vec<bloodspec.diag.Diagnostic>) -> () needs { std.sys.Fs } {
+    let rules_idx = resolver.add_doc(ruleset.loaded.clone())
+    for rule in ruleset.rules {
+        if rule.severity is .Off {
+            continue
+        }
+        for query in rule.given {
+            let hits = bloodspec.jsonpath.eval_resolved(mut resolver, doc_idx, query, rule.resolved)
+            for hit in hits {
+                for check in rule.checks {
+                    apply_check(mut resolver, rules_idx, rule, check, hit, mut diags)
+                }
+            }
+        }
+    }
+}
+
+priv fn apply_check(mut resolver: bloodspec.ref.Resolver, rules_idx: u64, rule: bloodspec.ruleset.Rule, check: bloodspec.ruleset.Check, hit: bloodspec.jsonpath.Hit, mut diags: Vec<bloodspec.diag.Diagnostic>) -> () needs { std.sys.Fs } {
+    let loaded = resolver.doc(hit.doc)
+    let target = resolve_target(loaded.doc, hit, check.field)
+    let outcome = run_function(mut resolver, rules_idx, hit.doc, loaded.doc, target.node, check)
+    if outcome.errors.is_empty() {
+        return
+    }
+    let property = property_name(hit, check.field)
+    let value = bloodspec.functions.print_value(loaded.doc, target.node)
+    let path = hit.json_path.clone()
+    let offsets = resolver.offsets[hit.doc].clone()
+    for err in outcome.errors {
+        let message = interpolate(rule, MessageBits { error: err.clone(), path: path.clone(), property: property.clone(), value: value.clone() })
+        let span_id = target.span ?? hit.node
+        let loc = bloodspec.node.loc_of(loaded, offsets, span_id)
+        diags.push(bloodspec.diag.Diagnostic {
+            path: hit.doc_path.clone(),
+            line: loc.line,
+            col: loc.col,
+            code: rule.id.clone(),
+            message,
+            severity: rule.severity.name(),
+        })
+    }
+}
+
+@derive(Copy) struct Target {
+    node: Option<yaml.NodeId>
+    span: Option<yaml.NodeId>
+}
+
+priv fn resolve_target(doc: yaml.Doc, hit: bloodspec.jsonpath.Hit, field: Option<str>) -> Target {
+    if field is .Some(name) {
+        if name == "@key" {
+            if hit.is_key {
+                Target { node: .Some(hit.node), span: .Some(hit.node) }
+            } else if hit.key_node is .Some(k) {
+                Target { node: .Some(k), span: .Some(k) }
+            } else {
+                Target { node: .None, span: .Some(hit.node) }
+            }
+        } else if hit.is_key {
+            Target { node: .None, span: .Some(hit.node) }
+        } else if bloodspec.node.get(doc, hit.node, name) is .Some(v) {
+            Target { node: .Some(v), span: .Some(v) }
+        } else {
+            Target { node: .None, span: .Some(hit.node) }
+        }
+    } else {
+        Target { node: .Some(hit.node), span: .Some(hit.node) }
+    }
+}
+
+priv fn run_function(mut resolver: bloodspec.ref.Resolver, rules_idx: u64, inst_doc: u64, doc: yaml.Doc, node: Option<yaml.NodeId>, check: bloodspec.ruleset.Check) -> bloodspec.functions.Outcome needs { std.sys.Fs } {
+    if check.function == "truthy" {
+        bloodspec.functions.truthy(doc, node)
+    } else if check.function == "falsy" {
+        bloodspec.functions.falsy(doc, node)
+    } else if check.function == "defined" {
+        bloodspec.functions.defined(node)
+    } else if check.function == "undefined" {
+        bloodspec.functions.undefined(node)
+    } else if check.function == "pattern" {
+        bloodspec.functions.pattern(doc, node, check.pattern)
+    } else if check.function == "casing" {
+        bloodspec.functions.casing(doc, node, check.casing)
+    } else if check.function == "enumeration" {
+        bloodspec.functions.enumeration(doc, node, check.enumeration)
+    } else if check.function == "length" {
+        bloodspec.functions.length(doc, node, check.length)
+    } else if check.function == "schema" {
+        if check.schema is .Some(opts) {
+            let patched = bloodspec.functions.SchemaOpts { schema_doc: rules_idx, schema: opts.schema, dialect: opts.dialect }
+            bloodspec.functions.schema(mut resolver, inst_doc, node, patched)
+        } else {
+            bloodspec.functions.Outcome { errors: ["schema function is missing options"] }
+        }
+    } else if check.function == "alphabetical" {
+        bloodspec.functions.alphabetical(doc, node, check.keyed_by)
+    } else if check.function == "xor" {
+        bloodspec.functions.xor(doc, node, check.xor_props)
+    } else {
+        bloodspec.functions.Outcome { errors: ["unknown function"] }
+    }
+}
+
+priv fn property_name(hit: bloodspec.jsonpath.Hit, field: Option<str>) -> str {
+    if field is .Some(name) {
+        if name == "@key" {
+            hit.key_name.clone()
+        } else {
+            name.clone()
+        }
+    } else if !hit.key_name.is_empty() {
+        hit.key_name.clone()
+    } else {
+        hit.json_path.clone()
+    }
+}
+
+struct MessageBits {
+    error: str
+    path: str
+    property: str
+    value: str
+}
+
+priv fn interpolate(rule: bloodspec.ruleset.Rule, bits: MessageBits) -> str {
+    if rule.message is .Some(tpl) {
+        let out = tpl.replace("{{error}}", bits.error)
+        out = out.replace("{{path}}", bits.path)
+        out = out.replace("{{property}}", bits.property)
+        out = out.replace("{{value}}", bits.value)
+        out.replace("{{description}}", rule.description)
+    } else if !rule.description.is_empty() {
+        rule.description.clone()
+    } else {
+        bits.error.clone()
+    }
+}
+
+priv fn load_input(path: str) -> bloodspec.load.LoadedDoc needs { std.sys.Fs, std.sys.Stdio } fails { bloodspec.load.LoadError } {
+    if path == "-" {
+        bloodspec.load.load_stdin()?
+    } else {
+        bloodspec.load.load_path(path)?
+    }
+}
+
+priv fn reject_dup_stdin(paths: Vec<str>) -> bool needs { std.sys.Stdio } {
+    let seen_stdin: bool = false
+    for p in paths {
+        if p == "-" {
+            if seen_stdin {
+                std.sys.Stdio.eprintln("error: stdin path '-' may be given only once")
+                return true
+            }
+            seen_stdin = true
+        }
+    }
+    false
+}

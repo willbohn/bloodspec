@@ -1,0 +1,1123 @@
+/// Spectral-compatible JSONPath subset: parse, evaluate, and typed syntax errors.
+namespace bloodspec.jsonpath
+
+/// Default recursive-descent depth budget.
+pub const MAX_DESCENT_DEPTH: u64 = 128
+
+/// Default recursive-descent node budget.
+pub const MAX_DESCENT_NODES: u64 = 100_000
+
+/// Typed JSONPath parse failure.
+pub enum PathError {
+    Invalid { msg: str, offset: u64 }
+}
+
+/// One compiled JSONPath query.
+pub struct Query {
+    pub source: str
+    pub steps: Vec<Step>
+}
+
+/// One JSONPath step after the root `$`.
+pub enum Step {
+    Prop { name: str }
+    Wildcard
+    Index { i: i64 }
+    Slice { start: Option<i64>, end: Option<i64> }
+    DescendProp { name: str }
+    DescendWild
+    UnionStr { keys: Vec<str> }
+    UnionIdx { idxs: Vec<i64> }
+    Filter { expr: FilterExpr }
+    Key
+}
+
+/// Filter predicate used by `[?(...)]`.
+pub enum FilterExpr {
+    Truthy { path: FilterPath }
+    Cmp { path: FilterPath, op: CmpOp, lit: Lit }
+    And { left: FilterExpr, right: FilterExpr }
+    Or { left: FilterExpr, right: FilterExpr }
+}
+
+/// Left-hand side of a filter comparison or truthiness test.
+pub enum FilterPath {
+    Current
+    Property
+    Field { name: str }
+}
+
+/// Comparison operator in a filter.
+@derive(Copy, Eq) pub enum CmpOp {
+    Eq
+    Ne
+}
+
+/// Literal on the right-hand side of a filter comparison.
+pub enum Lit {
+    Str { s: str }
+    Num { n: f64 }
+    Bool { b: bool }
+    Null
+}
+
+/// One matched node, with the JSONPath that selected it.
+pub struct Hit {
+    pub doc_path: str
+    pub doc: u64
+    pub node: yaml.NodeId
+    pub json_path: str
+    pub is_key: bool
+    pub key_name: str
+    pub key_node: Option<yaml.NodeId>
+    pub line: u64
+    pub col: u64
+}
+
+/// Parses a Spectral-relevant JSONPath expression.
+pub fn parse(expr: str) -> Query fails { PathError } {
+    let p = Parser { src: expr.clone(), i: 0 }
+    p.skip_ws()
+    if p.eof() || p.byte() != '$' {
+        fail .Invalid { msg: "JSONPath must start with '$'", offset: p.i }
+    }
+    p.i += 1
+    let steps: Vec<Step> = []
+    loop {
+        p.skip_ws()
+        if p.eof() {
+            break
+        }
+        let b: u8 = p.byte()
+        if b == '.' {
+            steps.push(p.parse_dot()?)
+        } else if b == '[' {
+            steps.push(p.parse_bracket()?)
+        } else if b == '~' {
+            p.i += 1
+            steps.push(.Key)
+        } else {
+            fail .Invalid { msg: "unexpected character in JSONPath", offset: p.i }
+        }
+    }
+    Query { source: expr.clone(), steps }
+}
+
+/// Evaluates `query` against one loaded document without following `$ref`.
+priv fn eval_doc(loaded: bloodspec.load.LoadedDoc, query: Query) -> Vec<Hit> {
+    let offsets = bloodspec.node.index_offsets(loaded)
+    let root = loaded.doc.root_id() ?? yaml.NodeId { idx: 0 }
+    let start = Cursor {
+        doc: 0,
+        node: root,
+        json_path: "$",
+        key_name: "",
+        key_node: .None,
+        is_key: false,
+    }
+    let hits: Vec<Hit> = []
+    let ctx = EvalCtx {
+        docs: [loaded.clone()],
+        offsets: [offsets],
+        resolved: false,
+    }
+    eval_from(ctx, move start, query, mut hits)
+    hits
+}
+
+/// Evaluates `query` starting at document `start_doc`. When `resolved` is true, `$ref` nodes are followed.
+pub fn eval_resolved(mut resolver: bloodspec.ref.Resolver, start_doc: u64, query: Query, resolved: bool) -> Vec<Hit> needs { std.sys.Fs } {
+    let loaded = resolver.doc(start_doc)
+    let root = loaded.doc.root_id() ?? yaml.NodeId { idx: 0 }
+    let start = Cursor {
+        doc: start_doc,
+        node: root,
+        json_path: "$",
+        key_name: "",
+        key_node: .None,
+        is_key: false,
+    }
+    let hits: Vec<Hit> = []
+    if resolved {
+        eval_from_resolved(mut resolver, move start, query, mut hits)
+    } else {
+        let ctx = EvalCtx {
+            docs: resolver.docs.clone(),
+            offsets: resolver.offsets.clone(),
+            resolved: false,
+        }
+        eval_from(ctx, move start, query, mut hits)
+    }
+    hits
+}
+
+/// Message for `err`.
+pub fn PathError.message(err: PathError) -> str {
+    match err {
+        .Invalid { msg, .. } => msg.clone(),
+    }
+}
+
+/// Byte offset of `err` in the expression.
+pub fn PathError.offset(err: PathError) -> u64 {
+    match err {
+        .Invalid { offset, .. } => offset,
+    }
+}
+
+struct Parser {
+    src: str
+    i: u64
+}
+
+struct Cursor {
+    doc: u64
+    node: yaml.NodeId
+    json_path: str
+    key_name: str
+    key_node: Option<yaml.NodeId>
+    is_key: bool
+}
+
+struct EvalCtx {
+    docs: Vec<bloodspec.load.LoadedDoc>
+    offsets: Vec<Vec<u64>>
+    resolved: bool
+}
+
+priv fn Parser.eof(p: Parser) -> bool {
+    p.i >= p.src.len()
+}
+
+priv fn Parser.byte(p: Parser) -> u8 {
+    p.src.byte(p.i)
+}
+
+priv fn Parser.skip_ws(mut p: Parser) {
+    while !p.eof() {
+        let b: u8 = p.byte()
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            p.i += 1
+        } else {
+            break
+        }
+    }
+}
+
+priv fn Parser.parse_dot(mut p: Parser) -> Step fails { PathError } {
+    p.i += 1
+    if p.eof() {
+        fail .Invalid { msg: "JSONPath ends after '.'", offset: p.i }
+    }
+    if p.byte() == '.' {
+        p.i += 1
+        p.skip_ws()
+        if p.eof() {
+            fail .Invalid { msg: "JSONPath ends after '..'", offset: p.i }
+        }
+        if p.byte() == '*' {
+            p.i += 1
+            .DescendWild
+        } else if p.byte() == '[' {
+            fail .Invalid { msg: "recursive descent into brackets is not in this subset", offset: p.i }
+        } else {
+            let name = p.parse_ident()?
+            .DescendProp { name }
+        }
+    } else if p.byte() == '*' {
+        p.i += 1
+        .Wildcard
+    } else {
+        let name = p.parse_ident()?
+        .Prop { name }
+    }
+}
+
+priv fn Parser.parse_ident(mut p: Parser) -> str fails { PathError } {
+    if p.eof() {
+        fail .Invalid { msg: "expected a property name", offset: p.i }
+    }
+    let start: u64 = p.i
+    while !p.eof() {
+        let b: u8 = p.byte()
+        if b == '.' || b == '[' || b == ']' || b == '~' || b == ')' || b == '(' || b == '=' || b == '!' || b == '&' || b == '|' || b == ',' || b == '\'' || b == '"' || b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            break
+        }
+        p.i += 1
+    }
+    if p.i == start {
+        fail .Invalid { msg: "expected a property name", offset: p.i }
+    }
+    p.src[start..p.i].clone()
+}
+
+priv fn Parser.parse_bracket(mut p: Parser) -> Step fails { PathError } {
+    p.i += 1
+    p.skip_ws()
+    if p.eof() {
+        fail .Invalid { msg: "unclosed '['", offset: p.i }
+    }
+    if p.byte() == '*' {
+        p.i += 1
+        p.skip_ws()
+        p.expect_byte(']')?
+        .Wildcard
+    } else if p.byte() == '?' {
+        p.parse_filter()?
+    } else if p.byte() == '\'' || p.byte() == '"' {
+        p.parse_quoted_or_union()?
+    } else if p.byte() == ':' || is_digit(p.byte()) || p.byte() == '-' {
+        p.parse_index_slice_or_union()?
+    } else {
+        fail .Invalid { msg: "invalid bracket selector", offset: p.i }
+    }
+}
+
+priv fn Parser.parse_quoted_or_union(mut p: Parser) -> Step fails { PathError } {
+    let keys: Vec<str> = []
+    keys.push(p.parse_quoted()?)
+    p.skip_ws()
+    while !p.eof() && p.byte() == ',' {
+        p.i += 1
+        p.skip_ws()
+        if p.eof() || (p.byte() != '\'' && p.byte() != '"') {
+            fail .Invalid { msg: "union entries must be quoted strings", offset: p.i }
+        }
+        keys.push(p.parse_quoted()?)
+        p.skip_ws()
+    }
+    p.expect_byte(']')?
+    if keys.len() == 1 {
+        .Prop { name: keys[0].clone() }
+    } else {
+        .UnionStr { keys }
+    }
+}
+
+priv fn Parser.parse_index_slice_or_union(mut p: Parser) -> Step fails { PathError } {
+    if p.byte() == ':' {
+        p.i += 1
+        p.skip_ws()
+        let end: Option<i64> = if !p.eof() && p.byte() != ']' {
+            .Some(p.parse_i64()?)
+        } else {
+            .None
+        }
+        p.skip_ws()
+        p.expect_byte(']')?
+        .Slice { start: .None, end }
+    } else {
+        let first = p.parse_i64()?
+        p.skip_ws()
+        if !p.eof() && p.byte() == ':' {
+            p.i += 1
+            p.skip_ws()
+            let end: Option<i64> = if !p.eof() && p.byte() != ']' {
+                .Some(p.parse_i64()?)
+            } else {
+                .None
+            }
+            p.skip_ws()
+            p.expect_byte(']')?
+            .Slice { start: .Some(first), end }
+        } else if !p.eof() && p.byte() == ',' {
+            let idxs: Vec<i64> = [first]
+            while !p.eof() && p.byte() == ',' {
+                p.i += 1
+                p.skip_ws()
+                idxs.push(p.parse_i64()?)
+                p.skip_ws()
+            }
+            p.expect_byte(']')?
+            .UnionIdx { idxs }
+        } else {
+            p.expect_byte(']')?
+            .Index { i: first }
+        }
+    }
+}
+
+priv fn Parser.parse_filter(mut p: Parser) -> Step fails { PathError } {
+    p.i += 1
+    p.skip_ws()
+    if p.eof() || p.byte() != '(' {
+        fail .Invalid { msg: "filter must use [?(...)]", offset: p.i }
+    }
+    p.i += 1
+    let expr = p.parse_or()?
+    p.skip_ws()
+    if p.eof() || p.byte() != ')' {
+        fail .Invalid { msg: "unclosed filter expression", offset: p.i }
+    }
+    p.i += 1
+    p.skip_ws()
+    p.expect_byte(']')?
+    .Filter { expr }
+}
+
+priv fn Parser.parse_or(mut p: Parser) -> FilterExpr fails { PathError } {
+    let left = p.parse_and()?
+    p.skip_ws()
+    if p.starts_with("||") {
+        p.i += 2
+        let right = p.parse_or()?
+        .Or { left, right }
+    } else {
+        left
+    }
+}
+
+priv fn Parser.parse_and(mut p: Parser) -> FilterExpr fails { PathError } {
+    let left = p.parse_cmp()?
+    p.skip_ws()
+    if p.starts_with("&&") {
+        p.i += 2
+        let right = p.parse_and()?
+        .And { left, right }
+    } else {
+        left
+    }
+}
+
+priv fn Parser.parse_cmp(mut p: Parser) -> FilterExpr fails { PathError } {
+    p.skip_ws()
+    if !p.eof() && p.byte() == '(' {
+        p.i += 1
+        let inner = p.parse_or()?
+        p.skip_ws()
+        if p.eof() || p.byte() != ')' {
+            fail .Invalid { msg: "unclosed filter group", offset: p.i }
+        }
+        p.i += 1
+        inner
+    } else {
+        let path = p.parse_filter_path()?
+        p.skip_ws()
+        if p.starts_with("===") || p.starts_with("!==") {
+            let op: CmpOp = if p.byte() == '!' { .Ne } else { .Eq }
+            p.i += 3
+            let lit = p.parse_lit()?
+            .Cmp { path, op, lit }
+        } else if p.starts_with("==") || p.starts_with("!=") {
+            let op: CmpOp = if p.byte() == '!' { .Ne } else { .Eq }
+            p.i += 2
+            let lit = p.parse_lit()?
+            .Cmp { path, op, lit }
+        } else {
+            .Truthy { path }
+        }
+    }
+}
+
+priv fn Parser.parse_filter_path(mut p: Parser) -> FilterPath fails { PathError } {
+    p.skip_ws()
+    if p.eof() || p.byte() != '@' {
+        fail .Invalid { msg: "filter path must start with '@'", offset: p.i }
+    }
+    p.i += 1
+    if p.starts_with(".property") || p.starts_with("property") {
+        if p.byte() == '.' {
+            p.i += 1
+        }
+        if p.starts_with("property") {
+            p.i += 8
+            if p.eof() || !is_ident_cont(p.byte()) {
+                .Property
+            } else {
+                fail .Invalid { msg: "invalid @property path", offset: p.i }
+            }
+        } else {
+            fail .Invalid { msg: "expected @property", offset: p.i }
+        }
+    } else if !p.eof() && p.byte() == '.' {
+        p.i += 1
+        let name = p.parse_ident()?
+        .Field { name }
+    } else if p.eof() || p.byte() == ' ' || p.byte() == ')' || p.byte() == '=' || p.byte() == '!' || p.byte() == '&' || p.byte() == '|' {
+        .Current
+    } else {
+        fail .Invalid { msg: "invalid filter path", offset: p.i }
+    }
+}
+
+priv fn Parser.parse_lit(mut p: Parser) -> Lit fails { PathError } {
+    p.skip_ws()
+    if p.eof() {
+        fail .Invalid { msg: "expected a filter literal", offset: p.i }
+    }
+    if p.byte() == '\'' || p.byte() == '"' {
+        .Str { s: p.parse_quoted()? }
+    } else if p.starts_with("true") {
+        p.i += 4
+        .Bool { b: true }
+    } else if p.starts_with("false") {
+        p.i += 5
+        .Bool { b: false }
+    } else if p.starts_with("null") {
+        p.i += 4
+        .Null
+    } else if is_digit(p.byte()) || p.byte() == '-' {
+        let n = p.parse_number()?
+        .Num { n }
+    } else {
+        fail .Invalid { msg: "expected a filter literal", offset: p.i }
+    }
+}
+
+priv fn Parser.parse_quoted(mut p: Parser) -> str fails { PathError } {
+    if p.eof() || (p.byte() != '\'' && p.byte() != '"') {
+        fail .Invalid { msg: "expected a quoted string", offset: p.i }
+    }
+    let quote: u8 = p.byte()
+    p.i += 1
+    let out: str = ""
+    while !p.eof() {
+        let b: u8 = p.byte()
+        if b == quote {
+            p.i += 1
+            return out
+        }
+        if b == '\\' {
+            p.i += 1
+            if p.eof() {
+                fail .Invalid { msg: "unterminated escape in quoted string", offset: p.i }
+            }
+            let e: u8 = p.byte()
+            if e == quote || e == '\\' {
+                out.push(ascii_or_raw(p.src, p.i))
+                p.i += 1
+            } else if e == 'n' {
+                out.push("\n")
+                p.i += 1
+            } else if e == 't' {
+                out.push("\t")
+                p.i += 1
+            } else {
+                fail .Invalid { msg: "unsupported escape in quoted string", offset: p.i }
+            }
+        } else {
+            let decoded = std.text.decode_char(p.src, p.i)
+            out.push(p.src[p.i..p.i + decoded.len])
+            p.i += decoded.len
+        }
+    }
+    fail .Invalid { msg: "unterminated quoted string", offset: p.i }
+}
+
+priv fn Parser.parse_i64(mut p: Parser) -> i64 fails { PathError } {
+    p.skip_ws()
+    let start: u64 = p.i
+    if !p.eof() && p.byte() == '-' {
+        p.i += 1
+    }
+    if p.eof() || !is_digit(p.byte()) {
+        fail .Invalid { msg: "expected an integer", offset: start }
+    }
+    while !p.eof() && is_digit(p.byte()) {
+        p.i += 1
+    }
+    let text = p.src[start..p.i].clone()
+    try {
+        std.num.parse_i64(text)?
+    } catch {
+        std.Malformed { .. } => fail .Invalid { msg: "invalid integer", offset: start },
+        std.Overflow { .. } => fail .Invalid { msg: "integer overflow", offset: start },
+    }
+}
+
+priv fn Parser.parse_number(mut p: Parser) -> f64 fails { PathError } {
+    p.skip_ws()
+    let start: u64 = p.i
+    if !p.eof() && p.byte() == '-' {
+        p.i += 1
+    }
+    if p.eof() || !is_digit(p.byte()) {
+        fail .Invalid { msg: "expected a number", offset: start }
+    }
+    while !p.eof() && is_digit(p.byte()) {
+        p.i += 1
+    }
+    if !p.eof() && p.byte() == '.' {
+        p.i += 1
+        if p.eof() || !is_digit(p.byte()) {
+            fail .Invalid { msg: "expected digits after decimal point", offset: p.i }
+        }
+        while !p.eof() && is_digit(p.byte()) {
+            p.i += 1
+        }
+    }
+    let text = p.src[start..p.i].clone()
+    try {
+        std.num.parse_f64(text)?
+    } catch {
+        std.Malformed { .. } => fail .Invalid { msg: "invalid number", offset: start },
+    }
+}
+
+priv fn Parser.expect_byte(mut p: Parser, want: u8) -> () fails { PathError } {
+    p.skip_ws()
+    if p.eof() || p.byte() != want {
+        fail .Invalid { msg: "unexpected end of bracket selector", offset: p.i }
+    }
+    p.i += 1
+}
+
+priv fn Parser.starts_with(p: Parser, prefix: str) -> bool {
+    if p.i + prefix.len() > p.src.len() {
+        false
+    } else {
+        p.src[p.i..p.i + prefix.len()] == prefix
+    }
+}
+
+priv fn eval_from(ctx: EvalCtx, move start: Cursor, query: Query, mut hits: Vec<Hit>) {
+    let current: Vec<Cursor> = [start]
+    for step in query.steps {
+        let next: Vec<Cursor> = []
+        for cur in current {
+            apply_step(ctx, cur, step, mut next)
+        }
+        current = next
+    }
+    for cur in current {
+        hits.push(hit_of(ctx, cur))
+    }
+}
+
+priv fn eval_from_resolved(mut resolver: bloodspec.ref.Resolver, move start: Cursor, query: Query, mut hits: Vec<Hit>) -> () needs { std.sys.Fs } {
+    let current: Vec<Cursor> = [start]
+    for step in query.steps {
+        let next: Vec<Cursor> = []
+        for cur in current {
+            apply_step_resolved(mut resolver, cur, step, mut next)
+        }
+        current = next
+    }
+    for cur in current {
+        if cur.is_key {
+            hits.push(hit_of_resolved(resolver, cur))
+        } else {
+            hits.push(hit_of_resolved(resolver, deref_cursor(mut resolver, cur)))
+        }
+    }
+}
+
+priv fn apply_step(ctx: EvalCtx, cur: Cursor, step: Step, mut out: Vec<Cursor>) {
+    match step {
+        .Prop { name } => step_prop(ctx, cur, name, mut out),
+        .Wildcard => step_wild(ctx, cur, mut out),
+        .Index { i } => step_index(ctx, cur, i, mut out),
+        .Slice { start, end } => step_slice(ctx, cur, start, end, mut out),
+        .DescendProp { name } => step_descend_prop(ctx, cur, name, mut out),
+        .DescendWild => step_descend_wild(ctx, cur, mut out),
+        .UnionStr { keys } => {
+            for k in keys {
+                step_prop(ctx, cur.clone_cursor(), k, mut out)
+            }
+        },
+        .UnionIdx { idxs } => {
+            for i in idxs {
+                step_index(ctx, cur.clone_cursor(), i, mut out)
+            }
+        },
+        .Filter { expr } => step_filter(ctx, cur, expr, mut out),
+        .Key => step_key(cur, mut out),
+    }
+}
+
+priv fn apply_step_resolved(mut resolver: bloodspec.ref.Resolver, cur: Cursor, step: Step, mut out: Vec<Cursor>) -> () needs { std.sys.Fs } {
+    let resolved_cur = deref_cursor(mut resolver, cur)
+    let ctx = EvalCtx {
+        docs: resolver.docs.clone(),
+        offsets: resolver.offsets.clone(),
+        resolved: true,
+    }
+    apply_step(ctx, resolved_cur, step, mut out)
+}
+
+priv fn Cursor.clone_cursor(c: Cursor) -> Cursor {
+    Cursor {
+        doc: c.doc,
+        node: c.node,
+        json_path: c.json_path.clone(),
+        key_name: c.key_name.clone(),
+        key_node: c.key_node,
+        is_key: c.is_key,
+    }
+}
+
+priv fn step_prop(ctx: EvalCtx, cur: Cursor, name: str, mut out: Vec<Cursor>) {
+    let loaded = ctx.docs[cur.doc].clone()
+    if bloodspec.node.get(loaded.doc, cur.node, name) is .Some(v) {
+        if key_node_of(loaded.doc, cur.node, name) is .Some(kid) {
+            out.push(Cursor {
+                doc: cur.doc,
+                node: v,
+                json_path: append_prop(cur.json_path, name),
+                key_name: name.clone(),
+                key_node: .Some(kid),
+                is_key: false,
+            })
+        }
+    }
+}
+
+priv fn step_wild(ctx: EvalCtx, cur: Cursor, mut out: Vec<Cursor>) {
+    let loaded = ctx.docs[cur.doc].clone()
+    if bloodspec.node.is_map(loaded.doc, cur.node) {
+        let keys = bloodspec.node.map_keys(loaded.doc, cur.node)
+        let vals = bloodspec.node.map_values(loaded.doc, cur.node)
+        for i in 0..keys.len() {
+            let name = bloodspec.node.as_str(loaded.doc, keys[i]) ?? ""
+            out.push(Cursor {
+                doc: cur.doc,
+                node: vals[i],
+                json_path: append_prop(cur.json_path, name),
+                key_name: name,
+                key_node: .Some(keys[i]),
+                is_key: false,
+            })
+        }
+    } else if bloodspec.node.is_seq(loaded.doc, cur.node) {
+        let items = bloodspec.node.seq_items(loaded.doc, cur.node)
+        for i in 0..items.len() {
+            out.push(Cursor {
+                doc: cur.doc,
+                node: items[i],
+                json_path: append_index(cur.json_path, i.to_i64()),
+                key_name: "",
+                key_node: .None,
+                is_key: false,
+            })
+        }
+    }
+}
+
+priv fn step_index(ctx: EvalCtx, cur: Cursor, i: i64, mut out: Vec<Cursor>) {
+    let loaded = ctx.docs[cur.doc].clone()
+    if bloodspec.node.is_seq(loaded.doc, cur.node) {
+        let items = bloodspec.node.seq_items(loaded.doc, cur.node)
+        if resolve_index(i, items.len()) is .Some(idx) {
+            out.push(Cursor {
+                doc: cur.doc,
+                node: items[idx],
+                json_path: append_index(cur.json_path, idx.to_i64()),
+                key_name: "",
+                key_node: .None,
+                is_key: false,
+            })
+        }
+    }
+}
+
+priv fn step_slice(ctx: EvalCtx, cur: Cursor, start: Option<i64>, end: Option<i64>, mut out: Vec<Cursor>) {
+    let loaded = ctx.docs[cur.doc].clone()
+    if bloodspec.node.is_seq(loaded.doc, cur.node) {
+        let items = bloodspec.node.seq_items(loaded.doc, cur.node)
+        let n: i64 = items.len().to_i64()
+        let s: i64 = clamp_slice(start ?? 0, n)
+        let e: i64 = clamp_slice(end ?? n, n)
+        let i: i64 = s
+        while i < e {
+            if i >= 0 {
+                let idx: u64 = i.to_u64()
+                if idx < items.len() {
+                    out.push(Cursor {
+                        doc: cur.doc,
+                        node: items[idx],
+                        json_path: append_index(cur.json_path, i),
+                        key_name: "",
+                        key_node: .None,
+                        is_key: false,
+                    })
+                }
+            }
+            i += 1
+        }
+    }
+}
+
+priv fn step_descend_prop(ctx: EvalCtx, cur: Cursor, name: str, mut out: Vec<Cursor>) {
+    let budget: u64 = MAX_DESCENT_NODES
+    descend_prop(ctx, cur, name, 0, mut budget, mut out)
+}
+
+priv fn step_descend_wild(ctx: EvalCtx, cur: Cursor, mut out: Vec<Cursor>) {
+    let budget: u64 = MAX_DESCENT_NODES
+    descend_wild(ctx, cur, 0, mut budget, mut out)
+}
+
+priv fn descend_prop(ctx: EvalCtx, cur: Cursor, name: str, depth: u64, mut budget: u64, mut out: Vec<Cursor>) {
+    if depth > MAX_DESCENT_DEPTH || budget == 0 {
+        return
+    }
+    budget -= 1
+    step_prop(ctx, cur.clone_cursor(), name, mut out)
+    walk_children(ctx, cur, depth, mut budget, mut out, name, true)
+}
+
+priv fn descend_wild(ctx: EvalCtx, cur: Cursor, depth: u64, mut budget: u64, mut out: Vec<Cursor>) {
+    if depth > MAX_DESCENT_DEPTH || budget == 0 {
+        return
+    }
+    budget -= 1
+    out.push(cur.clone_cursor())
+    walk_children(ctx, cur, depth, mut budget, mut out, "", false)
+}
+
+priv fn walk_children(ctx: EvalCtx, cur: Cursor, depth: u64, mut budget: u64, mut out: Vec<Cursor>, name: str, named: bool) {
+    let loaded = ctx.docs[cur.doc].clone()
+    if bloodspec.node.is_map(loaded.doc, cur.node) {
+        let keys = bloodspec.node.map_keys(loaded.doc, cur.node)
+        let vals = bloodspec.node.map_values(loaded.doc, cur.node)
+        for i in 0..keys.len() {
+            let kn = bloodspec.node.as_str(loaded.doc, keys[i]) ?? ""
+            let child = Cursor {
+                doc: cur.doc,
+                node: vals[i],
+                json_path: append_prop(cur.json_path, kn),
+                key_name: kn,
+                key_node: .Some(keys[i]),
+                is_key: false,
+            }
+            if named {
+                descend_prop(ctx, child, name, depth + 1, mut budget, mut out)
+            } else {
+                descend_wild(ctx, child, depth + 1, mut budget, mut out)
+            }
+        }
+    } else if bloodspec.node.is_seq(loaded.doc, cur.node) {
+        let items = bloodspec.node.seq_items(loaded.doc, cur.node)
+        for i in 0..items.len() {
+            let child = Cursor {
+                doc: cur.doc,
+                node: items[i],
+                json_path: append_index(cur.json_path, i.to_i64()),
+                key_name: "",
+                key_node: .None,
+                is_key: false,
+            }
+            if named {
+                descend_prop(ctx, child, name, depth + 1, mut budget, mut out)
+            } else {
+                descend_wild(ctx, child, depth + 1, mut budget, mut out)
+            }
+        }
+    }
+}
+
+priv fn step_filter(ctx: EvalCtx, cur: Cursor, expr: FilterExpr, mut out: Vec<Cursor>) {
+    let loaded = ctx.docs[cur.doc].clone()
+    if bloodspec.node.is_map(loaded.doc, cur.node) {
+        let keys = bloodspec.node.map_keys(loaded.doc, cur.node)
+        let vals = bloodspec.node.map_values(loaded.doc, cur.node)
+        for i in 0..keys.len() {
+            let name = bloodspec.node.as_str(loaded.doc, keys[i]) ?? ""
+            let child = Cursor {
+                doc: cur.doc,
+                node: vals[i],
+                json_path: append_prop(cur.json_path, name),
+                key_name: name,
+                key_node: .Some(keys[i]),
+                is_key: false,
+            }
+            if filter_holds(ctx, child, expr) {
+                out.push(child)
+            }
+        }
+    } else if bloodspec.node.is_seq(loaded.doc, cur.node) {
+        let items = bloodspec.node.seq_items(loaded.doc, cur.node)
+        for i in 0..items.len() {
+            let child = Cursor {
+                doc: cur.doc,
+                node: items[i],
+                json_path: append_index(cur.json_path, i.to_i64()),
+                key_name: "",
+                key_node: .None,
+                is_key: false,
+            }
+            if filter_holds(ctx, child, expr) {
+                out.push(child)
+            }
+        }
+    }
+}
+
+priv fn step_key(cur: Cursor, mut out: Vec<Cursor>) {
+    if cur.key_node is .Some(kid) {
+        let path: str = cur.json_path.clone()
+        path.push("~")
+        out.push(Cursor {
+            doc: cur.doc,
+            node: kid,
+            json_path: path,
+            key_name: cur.key_name.clone(),
+            key_node: cur.key_node,
+            is_key: true,
+        })
+    }
+}
+
+priv fn filter_holds(ctx: EvalCtx, cur: Cursor, expr: FilterExpr) -> bool {
+    match expr {
+        .Truthy { path } => {
+            if lookup_filter(ctx, cur, path) is .Some(n) {
+                is_truthy_node(ctx.docs[cur.doc].doc, n)
+            } else if path is .Property {
+                !cur.key_name.is_empty()
+            } else {
+                false
+            }
+        },
+        .Cmp { path, op, lit } => {
+            let got = filter_value(ctx, cur, path)
+            let eq = lit_eq(got, lit)
+            if op is .Eq { eq } else { !eq }
+        },
+        .And { left, right } => filter_holds(ctx, cur.clone_cursor(), left) && filter_holds(ctx, cur, right),
+        .Or { left, right } => filter_holds(ctx, cur.clone_cursor(), left) || filter_holds(ctx, cur, right),
+    }
+}
+
+priv fn lookup_filter(ctx: EvalCtx, cur: Cursor, path: FilterPath) -> Option<yaml.NodeId> {
+    match path {
+        .Current => .Some(cur.node),
+        .Property => cur.key_node,
+        .Field { name } => bloodspec.node.get(ctx.docs[cur.doc].doc, cur.node, name),
+    }
+}
+
+priv fn filter_value(ctx: EvalCtx, cur: Cursor, path: FilterPath) -> Lit {
+    match path {
+        .Property => .Str { s: cur.key_name.clone() },
+        .Current => node_lit(ctx.docs[cur.doc].doc, cur.node),
+        .Field { name } => {
+            if bloodspec.node.get(ctx.docs[cur.doc].doc, cur.node, name) is .Some(n) {
+                node_lit(ctx.docs[cur.doc].doc, n)
+            } else {
+                .Null
+            }
+        },
+    }
+}
+
+priv fn node_lit(doc: yaml.Doc, id: yaml.NodeId) -> Lit {
+    if bloodspec.node.is_null(doc, id) {
+        .Null
+    } else if bloodspec.node.as_bool(doc, id) is .Some(b) {
+        .Bool { b }
+    } else if bloodspec.node.as_number(doc, id) is .Some(n) {
+        if bloodspec.node.is_integer(doc, id) || bloodspec.node.json_type(doc, id) == "number" {
+            .Num { n }
+        } else if bloodspec.node.as_str(doc, id) is .Some(s) {
+            .Str { s }
+        } else {
+            .Num { n }
+        }
+    } else if bloodspec.node.as_str(doc, id) is .Some(s) {
+        .Str { s }
+    } else {
+        .Null
+    }
+}
+
+priv fn lit_eq(a: Lit, b: Lit) -> bool {
+    match (a, b) {
+        (.Str { s: sa }, .Str { s: sb }) => sa == sb,
+        (.Num { n: na }, .Num { n: nb }) => na == nb,
+        (.Bool { b: ba }, .Bool { b: bb }) => ba == bb,
+        (.Null, .Null) => true,
+        (.Str { .. }, .Num { .. }) => false,
+        (.Str { .. }, .Bool { .. }) => false,
+        (.Str { .. }, .Null) => false,
+        (.Num { .. }, .Str { .. }) => false,
+        (.Num { .. }, .Bool { .. }) => false,
+        (.Num { .. }, .Null) => false,
+        (.Bool { .. }, .Str { .. }) => false,
+        (.Bool { .. }, .Num { .. }) => false,
+        (.Bool { .. }, .Null) => false,
+        (.Null, .Str { .. }) => false,
+        (.Null, .Num { .. }) => false,
+        (.Null, .Bool { .. }) => false,
+    }
+}
+
+priv fn is_truthy_node(doc: yaml.Doc, id: yaml.NodeId) -> bool {
+    if bloodspec.node.is_null(doc, id) {
+        false
+    } else if bloodspec.node.as_bool(doc, id) is .Some(b) {
+        b
+    } else if bloodspec.node.as_str(doc, id) is .Some(s) {
+        if bloodspec.node.json_type(doc, id) == "string" {
+            !s.is_empty()
+        } else if bloodspec.node.as_number(doc, id) is .Some(n) {
+            n != 0.0
+        } else {
+            true
+        }
+    } else if bloodspec.node.as_number(doc, id) is .Some(n) {
+        n != 0.0
+    } else {
+        true
+    }
+}
+
+priv fn hit_of(ctx: EvalCtx, cur: Cursor) -> Hit {
+    let loaded = ctx.docs[cur.doc].clone()
+    let loc = bloodspec.node.loc_of(loaded, ctx.offsets[cur.doc].clone(), cur.node)
+    Hit {
+        doc_path: loaded.path.clone(),
+        doc: cur.doc,
+        node: cur.node,
+        json_path: cur.json_path.clone(),
+        is_key: cur.is_key,
+        key_name: cur.key_name.clone(),
+        key_node: cur.key_node,
+        line: loc.line,
+        col: loc.col,
+    }
+}
+
+priv fn hit_of_resolved(resolver: bloodspec.ref.Resolver, cur: Cursor) -> Hit {
+    let loaded = resolver.doc(cur.doc)
+    let loc = bloodspec.node.loc_of(loaded, resolver.offsets[cur.doc].clone(), cur.node)
+    Hit {
+        doc_path: loaded.path.clone(),
+        doc: cur.doc,
+        node: cur.node,
+        json_path: cur.json_path.clone(),
+        is_key: cur.is_key,
+        key_name: cur.key_name.clone(),
+        key_node: cur.key_node,
+        line: loc.line,
+        col: loc.col,
+    }
+}
+
+priv fn deref_cursor(mut resolver: bloodspec.ref.Resolver, cur: Cursor) -> Cursor needs { std.sys.Fs } {
+    let loaded = resolver.doc(cur.doc)
+    if bloodspec.node.ref_of(loaded.doc, cur.node) is .Some(raw) {
+        resolver.reset_stack()
+        try {
+            let t = resolver.resolve(cur.doc, raw)?
+            let d = resolver.deref(t)?
+            Cursor {
+                doc: d.doc,
+                node: d.node,
+                json_path: cur.json_path.clone(),
+                key_name: cur.key_name.clone(),
+                key_node: cur.key_node,
+                is_key: cur.is_key,
+            }
+        } catch {
+            bloodspec.ref.RefError.InvalidPointer { .. } => cur.clone_cursor(),
+            bloodspec.ref.RefError.Unresolved { .. } => cur.clone_cursor(),
+            bloodspec.ref.RefError.Cycle { .. } => cur.clone_cursor(),
+            bloodspec.ref.RefError.Remote { .. } => cur.clone_cursor(),
+            bloodspec.ref.RefError.Load { .. } => cur.clone_cursor(),
+            bloodspec.ref.RefError.Depth => cur.clone_cursor(),
+            bloodspec.ref.RefError.Expansion => cur.clone_cursor(),
+        }
+    } else {
+        Cursor {
+            doc: cur.doc,
+            node: bloodspec.node.resolved(loaded.doc, cur.node),
+            json_path: cur.json_path.clone(),
+            key_name: cur.key_name.clone(),
+            key_node: cur.key_node,
+            is_key: cur.is_key,
+        }
+    }
+}
+
+priv fn key_node_of(doc: yaml.Doc, map: yaml.NodeId, name: str) -> Option<yaml.NodeId> {
+    let keys = bloodspec.node.map_keys(doc, map)
+    for k in keys {
+        if (bloodspec.node.as_str(doc, k) ?? "") == name {
+            return .Some(k)
+        }
+    }
+    .None
+}
+
+priv fn append_prop(path: str, name: str) -> str {
+    let out: str = path.clone()
+    if is_plain_ident(name) {
+        out.push(".")
+        out.push(name)
+    } else {
+        out.push("['")
+        out.push(escape_quote(name))
+        out.push("']")
+    }
+    out
+}
+
+priv fn append_index(path: str, i: i64) -> str {
+    let out: str = path.clone()
+    out.push("[")
+    std.text.push_i64(mut out, i)
+    out.push("]")
+    out
+}
+
+priv fn is_plain_ident(name: str) -> bool {
+    if name.is_empty() {
+        false
+    } else {
+        let ok: bool = true
+        for i in 0..name.len() {
+            let b: u8 = name.byte(i)
+            if i == 0 {
+                if !is_ident_start(b) {
+                    ok = false
+                }
+            } else if !is_ident_cont(b) {
+                ok = false
+            }
+        }
+        ok
+    }
+}
+
+priv fn escape_quote(name: str) -> str {
+    name.replace("\\", "\\\\").replace("'", "\\'")
+}
+
+priv fn resolve_index(i: i64, n: u64) -> Option<u64> {
+    let len: i64 = n.to_i64()
+    let idx: i64 = if i < 0 { len + i } else { i }
+    if idx < 0 || idx >= len {
+        .None
+    } else {
+        .Some(idx.to_u64())
+    }
+}
+
+priv fn clamp_slice(i: i64, n: i64) -> i64 {
+    let v: i64 = if i < 0 { n + i } else { i }
+    if v < 0 {
+        0
+    } else if v > n {
+        n
+    } else {
+        v
+    }
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_'
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || is_digit(b) || b == '-'
+}
+
+priv fn ascii_or_raw(src: str, i: u64) -> str {
+    let decoded = std.text.decode_char(src, i)
+    src[i..i + decoded.len].clone()
+}
