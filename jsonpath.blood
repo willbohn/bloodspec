@@ -59,6 +59,7 @@ pub enum Lit {
     Num { n: f64 }
     Bool { b: bool }
     Null
+    Other
 }
 
 /// One matched node, with the JSONPath that selected it.
@@ -627,12 +628,56 @@ priv fn apply_step(ctx: EvalCtx, cur: Cursor, step: Step, mut out: Vec<Cursor>) 
 
 priv fn apply_step_resolved(mut resolver: bloodspec.ref.Resolver, cur: Cursor, step: Step, mut out: Vec<Cursor>) -> () needs { std.sys.Fs } {
     let resolved_cur = deref_cursor(mut resolver, cur)
-    let ctx = EvalCtx {
+    match step {
+        .DescendProp { name } => {
+            let seen: Vec<str> = []
+            let budget: u64 = MAX_DESCENT_NODES
+            descend_prop_resolved(mut resolver, resolved_cur, name, 0, mut budget, mut seen, mut out)
+        },
+        .DescendWild => {
+            let seen: Vec<str> = []
+            let budget: u64 = MAX_DESCENT_NODES
+            descend_wild_resolved(mut resolver, resolved_cur, 0, mut budget, mut seen, mut out)
+        },
+        .Filter { expr } => step_filter_resolved(mut resolver, resolved_cur, expr, mut out),
+        .Prop { name } => {
+            let ctx = resolved_ctx(resolver)
+            step_prop(ctx, resolved_cur, name, mut out)
+        },
+        .Wildcard => {
+            let ctx = resolved_ctx(resolver)
+            step_wild(ctx, resolved_cur, mut out)
+        },
+        .Index { i } => {
+            let ctx = resolved_ctx(resolver)
+            step_index(ctx, resolved_cur, i, mut out)
+        },
+        .Slice { start, end } => {
+            let ctx = resolved_ctx(resolver)
+            step_slice(ctx, resolved_cur, start, end, mut out)
+        },
+        .UnionStr { keys } => {
+            let ctx = resolved_ctx(resolver)
+            for k in keys {
+                step_prop(ctx, resolved_cur.clone_cursor(), k, mut out)
+            }
+        },
+        .UnionIdx { idxs } => {
+            let ctx = resolved_ctx(resolver)
+            for i in idxs {
+                step_index(ctx, resolved_cur.clone_cursor(), i, mut out)
+            }
+        },
+        .Key => step_key(resolved_cur, mut out),
+    }
+}
+
+priv fn resolved_ctx(resolver: bloodspec.ref.Resolver) -> EvalCtx {
+    EvalCtx {
         docs: resolver.docs.clone(),
         offsets: resolver.offsets.clone(),
         resolved: true,
     }
-    apply_step(ctx, resolved_cur, step, mut out)
 }
 
 priv fn Cursor.clone_cursor(c: Cursor) -> Cursor {
@@ -806,6 +851,127 @@ priv fn walk_children(ctx: EvalCtx, cur: Cursor, depth: u64, mut budget: u64, mu
     }
 }
 
+priv fn descend_prop_resolved(mut resolver: bloodspec.ref.Resolver, cur: Cursor, name: str, depth: u64, mut budget: u64, mut seen: Vec<str>, mut out: Vec<Cursor>) -> () needs { std.sys.Fs } {
+    if depth > MAX_DESCENT_DEPTH || budget == 0 {
+        return
+    }
+    let key = visit_key(cur.doc, cur.node)
+    if seen.contains(key) {
+        return
+    }
+    seen.push(key)
+    budget -= 1
+    let ctx = resolved_ctx(resolver)
+    step_prop(ctx, cur.clone_cursor(), name, mut out)
+    walk_children_resolved(mut resolver, cur, name, true, depth, mut budget, mut seen, mut out)
+}
+
+priv fn descend_wild_resolved(mut resolver: bloodspec.ref.Resolver, cur: Cursor, depth: u64, mut budget: u64, mut seen: Vec<str>, mut out: Vec<Cursor>) -> () needs { std.sys.Fs } {
+    if depth > MAX_DESCENT_DEPTH || budget == 0 {
+        return
+    }
+    let key = visit_key(cur.doc, cur.node)
+    if seen.contains(key) {
+        return
+    }
+    seen.push(key)
+    budget -= 1
+    out.push(cur.clone_cursor())
+    walk_children_resolved(mut resolver, cur, "", false, depth, mut budget, mut seen, mut out)
+}
+
+priv fn walk_children_resolved(mut resolver: bloodspec.ref.Resolver, cur: Cursor, name: str, named: bool, depth: u64, mut budget: u64, mut seen: Vec<str>, mut out: Vec<Cursor>) -> () needs { std.sys.Fs } {
+    let loaded = resolver.doc(cur.doc)
+    if bloodspec.node.is_map(loaded.doc, cur.node) {
+        let keys = bloodspec.node.map_keys(loaded.doc, cur.node)
+        let vals = bloodspec.node.map_values(loaded.doc, cur.node)
+        for i in 0..keys.len() {
+            let kn = bloodspec.node.as_str(loaded.doc, keys[i]) ?? ""
+            let child = Cursor {
+                doc: cur.doc,
+                node: vals[i],
+                json_path: append_prop(cur.json_path, kn),
+                key_name: kn,
+                key_node: .Some(keys[i]),
+                is_key: false,
+            }
+            let resolved_child = deref_cursor(mut resolver, child)
+            if named {
+                descend_prop_resolved(mut resolver, resolved_child, name, depth + 1, mut budget, mut seen, mut out)
+            } else {
+                descend_wild_resolved(mut resolver, resolved_child, depth + 1, mut budget, mut seen, mut out)
+            }
+        }
+    } else if bloodspec.node.is_seq(loaded.doc, cur.node) {
+        let items = bloodspec.node.seq_items(loaded.doc, cur.node)
+        for i in 0..items.len() {
+            let child = Cursor {
+                doc: cur.doc,
+                node: items[i],
+                json_path: append_index(cur.json_path, i.to_i64()),
+                key_name: "",
+                key_node: .None,
+                is_key: false,
+            }
+            let resolved_child = deref_cursor(mut resolver, child)
+            if named {
+                descend_prop_resolved(mut resolver, resolved_child, name, depth + 1, mut budget, mut seen, mut out)
+            } else {
+                descend_wild_resolved(mut resolver, resolved_child, depth + 1, mut budget, mut seen, mut out)
+            }
+        }
+    }
+}
+
+priv fn step_filter_resolved(mut resolver: bloodspec.ref.Resolver, cur: Cursor, expr: FilterExpr, mut out: Vec<Cursor>) -> () needs { std.sys.Fs } {
+    let loaded = resolver.doc(cur.doc)
+    if bloodspec.node.is_map(loaded.doc, cur.node) {
+        let keys = bloodspec.node.map_keys(loaded.doc, cur.node)
+        let vals = bloodspec.node.map_values(loaded.doc, cur.node)
+        for i in 0..keys.len() {
+            let name = bloodspec.node.as_str(loaded.doc, keys[i]) ?? ""
+            let child = Cursor {
+                doc: cur.doc,
+                node: vals[i],
+                json_path: append_prop(cur.json_path, name),
+                key_name: name,
+                key_node: .Some(keys[i]),
+                is_key: false,
+            }
+            let resolved_child = deref_cursor(mut resolver, child)
+            let filter_ctx = resolved_ctx(resolver)
+            if filter_holds(filter_ctx, resolved_child.clone_cursor(), expr) {
+                out.push(resolved_child)
+            }
+        }
+    } else if bloodspec.node.is_seq(loaded.doc, cur.node) {
+        let items = bloodspec.node.seq_items(loaded.doc, cur.node)
+        for i in 0..items.len() {
+            let child = Cursor {
+                doc: cur.doc,
+                node: items[i],
+                json_path: append_index(cur.json_path, i.to_i64()),
+                key_name: "",
+                key_node: .None,
+                is_key: false,
+            }
+            let resolved_child = deref_cursor(mut resolver, child)
+            let filter_ctx = resolved_ctx(resolver)
+            if filter_holds(filter_ctx, resolved_child.clone_cursor(), expr) {
+                out.push(resolved_child)
+            }
+        }
+    }
+}
+
+priv fn visit_key(doc: u64, node: yaml.NodeId) -> str {
+    let out: str = ""
+    std.text.push_u64(mut out, doc)
+    out.push(":")
+    std.text.push_u64(mut out, node.idx.to_u64())
+    out
+}
+
 priv fn step_filter(ctx: EvalCtx, cur: Cursor, expr: FilterExpr, mut out: Vec<Cursor>) {
     let loaded = ctx.docs[cur.doc].clone()
     if bloodspec.node.is_map(loaded.doc, cur.node) {
@@ -917,7 +1083,7 @@ priv fn node_lit(doc: yaml.Doc, id: yaml.NodeId) -> Lit {
     } else if bloodspec.node.as_str(doc, id) is .Some(s) {
         .Str { s }
     } else {
-        .Null
+        .Other
     }
 }
 
@@ -939,6 +1105,15 @@ priv fn lit_eq(a: Lit, b: Lit) -> bool {
         (.Null, .Str { .. }) => false,
         (.Null, .Num { .. }) => false,
         (.Null, .Bool { .. }) => false,
+        (.Other, .Other) => true,
+        (.Other, .Str { .. }) => false,
+        (.Other, .Num { .. }) => false,
+        (.Other, .Bool { .. }) => false,
+        (.Other, .Null) => false,
+        (.Str { .. }, .Other) => false,
+        (.Num { .. }, .Other) => false,
+        (.Bool { .. }, .Other) => false,
+        (.Null, .Other) => false,
     }
 }
 

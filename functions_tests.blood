@@ -60,6 +60,20 @@ test "casing types pass and fail" {
     assert casing(hdr.doc, field(hdr, "v"), CasingOpts { kind: "pascal", disallow_digits: false, separator: .Some("-"), allow_leading: false }).errors.is_empty()
 }
 
+test "casing rejects Spectral-invalid camel pascal and leading digits" {
+    let loaded = load_src("fooBAR: fooBAR\nparseURL: parseURL\nHTTPServer: HTTPServer\none: 1-foo\ncamel: veryLongName\npascal: VeryLongName\nkebab: very-long-name\nsnake: very_long_name\ncobol: VERY-LONG-NAME\nmacro: VERY_LONG_NAME\n")?
+    assert !casing(loaded.doc, field(loaded, "fooBAR"), CasingOpts { kind: "camel", disallow_digits: false, separator: .None, allow_leading: false }).errors.is_empty()
+    assert !casing(loaded.doc, field(loaded, "parseURL"), CasingOpts { kind: "camel", disallow_digits: false, separator: .None, allow_leading: false }).errors.is_empty()
+    assert !casing(loaded.doc, field(loaded, "HTTPServer"), CasingOpts { kind: "pascal", disallow_digits: false, separator: .None, allow_leading: false }).errors.is_empty()
+    assert !casing(loaded.doc, field(loaded, "one"), CasingOpts { kind: "kebab", disallow_digits: false, separator: .None, allow_leading: false }).errors.is_empty()
+    assert casing(loaded.doc, field(loaded, "camel"), CasingOpts { kind: "camel", disallow_digits: false, separator: .None, allow_leading: false }).errors.is_empty()
+    assert casing(loaded.doc, field(loaded, "pascal"), CasingOpts { kind: "pascal", disallow_digits: false, separator: .None, allow_leading: false }).errors.is_empty()
+    assert casing(loaded.doc, field(loaded, "kebab"), CasingOpts { kind: "kebab", disallow_digits: false, separator: .None, allow_leading: false }).errors.is_empty()
+    assert casing(loaded.doc, field(loaded, "snake"), CasingOpts { kind: "snake", disallow_digits: false, separator: .None, allow_leading: false }).errors.is_empty()
+    assert casing(loaded.doc, field(loaded, "cobol"), CasingOpts { kind: "cobol", disallow_digits: false, separator: .None, allow_leading: false }).errors.is_empty()
+    assert casing(loaded.doc, field(loaded, "macro"), CasingOpts { kind: "macro", disallow_digits: false, separator: .None, allow_leading: false }).errors.is_empty()
+}
+
 test "enumeration pass and fail" {
     let loaded = load_src("ok: users\nbad: other\n")?
     let vals: Vec<EnumVal> = [.Str { s: "users" }, .Str { s: "articles" }]

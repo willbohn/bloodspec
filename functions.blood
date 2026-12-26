@@ -434,36 +434,72 @@ priv fn flat_ok(text: str) -> bool {
 }
 
 priv fn camel_ok(text: str) -> bool {
-    if text.is_empty() || !is_lower(text.byte(0)) {
-        false
-    } else {
-        ident_alnum(text)
-    }
+    hump_ok(text, false)
 }
 
 priv fn pascal_ok(text: str) -> bool {
-    if text.is_empty() || !is_upper(text.byte(0)) {
+    hump_ok(text, true)
+}
+
+priv fn hump_ok(text: str, pascal: bool) -> bool {
+    if text.is_empty() {
+        false
+    } else if pascal {
+        if !is_upper(text.byte(0)) {
+            false
+        } else {
+            hump_rest(text)
+        }
+    } else if !is_lower(text.byte(0)) {
         false
     } else {
-        ident_alnum(text)
+        hump_rest(text)
     }
 }
 
-priv fn ident_alnum(text: str) -> bool {
-    let ok: bool = true
-    for i in 0..text.len() {
+priv fn hump_rest(text: str) -> bool {
+    let n: u64 = text.len()
+    let i: u64 = 1
+    while i < n && (is_lower(text.byte(i)) || is_digit(text.byte(i))) {
+        i += 1
+    }
+    while i < n {
         let b: u8 = text.byte(i)
-        if !is_lower(b) && !is_upper(b) && !is_digit(b) {
-            ok = false
+        if !is_upper(b) && !is_digit(b) {
+            return false
+        }
+        i += 1
+        if i == n {
+            return true
+        }
+        if !is_lower(text.byte(i)) && !is_digit(text.byte(i)) {
+            return false
+        }
+        while i < n && (is_lower(text.byte(i)) || is_digit(text.byte(i))) {
+            i += 1
         }
     }
-    ok
+    true
 }
 
 priv fn separated_ok(text: str, sep: u8, upper: bool) -> bool {
     if text.is_empty() {
         false
-    } else if text.byte(0) == sep || text.byte(text.len() - 1) == sep {
+    } else if upper {
+        if !is_upper(text.byte(0)) {
+            false
+        } else {
+            separated_body(text, sep, true)
+        }
+    } else if !is_lower(text.byte(0)) {
+        false
+    } else {
+        separated_body(text, sep, false)
+    }
+}
+
+priv fn separated_body(text: str, sep: u8, upper: bool) -> bool {
+    if text.byte(text.len() - 1) == sep {
         false
     } else {
         let ok: bool = true

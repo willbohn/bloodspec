@@ -59,4 +59,4 @@ blood build -o bloodspec
 1. Unified YAML/JSON loader, line-offset span index, CLI, tests, and CI.
 2. RFC 6901 `$ref` resolver, OpenAPI 3.0/3.1 structural validator, and JSON Schema validator.
 3. Custom YAML rules (this revision).
-4. SARIF 2.1.0 output for lint findings, beyond the diagnostic SARIF in this revision.
+4. Built-in `oas:recommended` ruleset, plus SARIF schema validation and polish.

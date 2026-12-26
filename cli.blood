@@ -75,19 +75,28 @@ priv fn apply_ruleset(mut resolver: bloodspec.ref.Resolver, doc_idx: u64, rulese
 
 priv fn apply_check(mut resolver: bloodspec.ref.Resolver, rules_idx: u64, rule: bloodspec.ruleset.Rule, check: bloodspec.ruleset.Check, hit: bloodspec.jsonpath.Hit, mut diags: Vec<bloodspec.diag.Diagnostic>) -> () needs { std.sys.Fs } {
     let loaded = resolver.doc(hit.doc)
-    let target = resolve_target(loaded.doc, hit, check.field)
-    let outcome = run_function(mut resolver, rules_idx, hit.doc, loaded.doc, target.node, check)
+    let targets = resolve_targets(loaded.doc, hit, check.field)
+    for target in targets {
+        apply_target(mut resolver, rules_idx, rule, check, hit, target, mut diags)
+    }
+}
+
+priv fn apply_target(mut resolver: bloodspec.ref.Resolver, rules_idx: u64, rule: bloodspec.ruleset.Rule, check: bloodspec.ruleset.Check, hit: bloodspec.jsonpath.Hit, target: Target, mut diags: Vec<bloodspec.diag.Diagnostic>) -> () needs { std.sys.Fs } {
+    let eval = eval_target(mut resolver, hit.doc, target, rule.resolved)
+    let loaded = resolver.doc(eval.doc)
+    let outcome = run_function(mut resolver, rules_idx, eval.doc, loaded.doc, eval.node, check)
     if outcome.errors.is_empty() {
         return
     }
-    let property = property_name(hit, check.field)
-    let value = bloodspec.functions.print_value(loaded.doc, target.node)
+    let property = target.property.clone()
+    let value = bloodspec.functions.print_value(loaded.doc, eval.node)
     let path = hit.json_path.clone()
+    let span_loaded = resolver.doc(hit.doc)
     let offsets = resolver.offsets[hit.doc].clone()
     for err in outcome.errors {
         let message = interpolate(rule, MessageBits { error: err.clone(), path: path.clone(), property: property.clone(), value: value.clone() })
         let span_id = target.span ?? hit.node
-        let loc = bloodspec.node.loc_of(loaded, offsets, span_id)
+        let loc = bloodspec.node.loc_of(span_loaded, offsets, span_id)
         diags.push(bloodspec.diag.Diagnostic {
             path: hit.doc_path.clone(),
             line: loc.line,
@@ -99,30 +108,72 @@ priv fn apply_check(mut resolver: bloodspec.ref.Resolver, rules_idx: u64, rule: 
     }
 }
 
-@derive(Copy) struct Target {
+struct Target {
     node: Option<yaml.NodeId>
     span: Option<yaml.NodeId>
+    property: str
 }
 
-priv fn resolve_target(doc: yaml.Doc, hit: bloodspec.jsonpath.Hit, field: Option<str>) -> Target {
+@derive(Copy) struct EvalTarget {
+    doc: u64
+    node: Option<yaml.NodeId>
+}
+
+priv fn resolve_targets(doc: yaml.Doc, hit: bloodspec.jsonpath.Hit, field: Option<str>) -> Vec<Target> {
+    let out: Vec<Target> = []
     if field is .Some(name) {
         if name == "@key" {
             if hit.is_key {
-                Target { node: .Some(hit.node), span: .Some(hit.node) }
+                out.push(Target { node: .Some(hit.node), span: .Some(hit.node), property: hit.key_name.clone() })
+            } else if bloodspec.node.is_map(doc, hit.node) {
+                let keys = bloodspec.node.map_keys(doc, hit.node)
+                for k in keys {
+                    let kn = bloodspec.node.as_str(doc, k) ?? ""
+                    out.push(Target { node: .Some(k), span: .Some(k), property: kn })
+                }
             } else if hit.key_node is .Some(k) {
-                Target { node: .Some(k), span: .Some(k) }
+                out.push(Target { node: .Some(k), span: .Some(k), property: hit.key_name.clone() })
             } else {
-                Target { node: .None, span: .Some(hit.node) }
+                out.push(Target { node: .None, span: .Some(hit.node), property: hit.key_name.clone() })
             }
         } else if hit.is_key {
-            Target { node: .None, span: .Some(hit.node) }
+            out.push(Target { node: .None, span: .Some(hit.node), property: name.clone() })
         } else if bloodspec.node.get(doc, hit.node, name) is .Some(v) {
-            Target { node: .Some(v), span: .Some(v) }
+            out.push(Target { node: .Some(v), span: .Some(v), property: name.clone() })
         } else {
-            Target { node: .None, span: .Some(hit.node) }
+            out.push(Target { node: .None, span: .Some(hit.node), property: name.clone() })
         }
     } else {
-        Target { node: .Some(hit.node), span: .Some(hit.node) }
+        out.push(Target { node: .Some(hit.node), span: .Some(hit.node), property: property_name(hit, field) })
+    }
+    out
+}
+
+priv fn eval_target(mut resolver: bloodspec.ref.Resolver, doc_idx: u64, target: Target, resolved: bool) -> EvalTarget needs { std.sys.Fs } {
+    if !resolved {
+        EvalTarget { doc: doc_idx, node: target.node }
+    } else if target.node is .Some(id) {
+        let loaded = resolver.doc(doc_idx)
+        if bloodspec.node.ref_of(loaded.doc, id) is .Some(raw) {
+            resolver.reset_stack()
+            try {
+                let t = resolver.resolve(doc_idx, raw)?
+                let d = resolver.deref(t)?
+                EvalTarget { doc: d.doc, node: .Some(d.node) }
+            } catch {
+                bloodspec.ref.RefError.InvalidPointer { .. } => EvalTarget { doc: doc_idx, node: target.node },
+                bloodspec.ref.RefError.Unresolved { .. } => EvalTarget { doc: doc_idx, node: target.node },
+                bloodspec.ref.RefError.Cycle { .. } => EvalTarget { doc: doc_idx, node: target.node },
+                bloodspec.ref.RefError.Remote { .. } => EvalTarget { doc: doc_idx, node: target.node },
+                bloodspec.ref.RefError.Load { .. } => EvalTarget { doc: doc_idx, node: target.node },
+                bloodspec.ref.RefError.Depth => EvalTarget { doc: doc_idx, node: target.node },
+                bloodspec.ref.RefError.Expansion => EvalTarget { doc: doc_idx, node: target.node },
+            }
+        } else {
+            EvalTarget { doc: doc_idx, node: .Some(bloodspec.node.resolved(loaded.doc, id)) }
+        }
+    } else {
+        EvalTarget { doc: doc_idx, node: .None }
     }
 }
 

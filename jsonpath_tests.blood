@@ -142,3 +142,37 @@ test "malformed expressions are typed parse errors" {
 test "missing properties yield no matches" {
     assert hits_for("a: 1\n", "$.missing")?.is_empty()
 }
+
+test "object compared to null is not a match" {
+    let hits = hits_for("items:\n  - x:\n      a: 1\n  - x: null\n", "$.items[?(@.x == null)]")?
+    assert hits.len() == 1
+}
+
+test "resolved recursive descent follows file refs" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.write("child.yaml", std.bytes.of_str("description: from-ref\n"))?
+        std.sys.Fs.write("spec.yaml", std.bytes.of_str("item:\n  $$ref: child.yaml\n"))?
+        let loaded = bloodspec.load.load_path("spec.yaml")?
+        let r = bloodspec.ref.Resolver.new()?
+        let idx = r.add_doc(move loaded)
+        let q = parse("$..description")?
+        let unresolved = eval_resolved(mut r, idx, q, false)
+        assert unresolved.is_empty()
+        let q2 = parse("$..description")?
+        let resolved = eval_resolved(mut r, idx, q2, true)
+        assert resolved.len() == 1
+    }
+}
+
+test "resolved filter traverses refs" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let src = "items:\n  - $$ref: '#/defs/Pet'\ndefs:\n  Pet:\n    type: object\n"
+        let loaded = load_src(src)?
+        let r = bloodspec.ref.Resolver.new()?
+        let idx = r.add_doc(move loaded)
+        let raw = eval_resolved(mut r, idx, parse("$.items[?(@.type == 'object')]")?, false)
+        assert raw.is_empty()
+        let hits = eval_resolved(mut r, idx, parse("$.items[?(@.type == 'object')]")?, true)
+        assert hits.len() == 1
+    }
+}
