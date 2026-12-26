@@ -118,7 +118,7 @@ pub fn load_bytes_with(path: str, bytes: [u8], options: yaml.Options) -> LoadedD
     let index = bloodspec.span.LineIndex.from_text(source)
     let parsed = yaml.parse_bytes_with(bytes, options) catch {
         yaml.Error { kind, offset, msg, .. } => {
-            let loc = index.loc(source, offset)
+            let loc = index.loc_span(source, bloodspec.span.Span { start: offset, end: offset })
             fail .Parse {
                 path: path.clone(),
                 kind,
@@ -130,7 +130,6 @@ pub fn load_bytes_with(path: str, bytes: [u8], options: yaml.Options) -> LoadedD
         },
     }
     check_alias_budget(path, parsed, options.max_alias_expansions)?
-    let _ = index.loc_span(source, bloodspec.span.Span { start: 0, end: source.len() })
     LoadedDoc {
         path: path.clone(),
         source: source.clone(),
