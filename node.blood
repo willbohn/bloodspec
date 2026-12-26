@@ -250,9 +250,10 @@ priv fn locate_scalar(source: str, text: str, from: u64) -> u64 {
         from
     } else if (try std.text.find_from(source, text, from)) is .Ok(at) {
         at
-    } else if (try std.text.find(source, text)) is .Ok(at) {
-        at
     } else {
+        // Decoded YAML/JSON scalars can differ from the source spelling
+        // (escapes, quoting). Searching the whole document again for every
+        // miss is quadratic on multi-megabyte specs, so stay at the cursor.
         from
     }
 }

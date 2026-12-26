@@ -640,32 +640,18 @@ priv fn apply_step_resolved(mut resolver: bloodspec.ref.Resolver, cur: Cursor, s
             descend_wild_resolved(mut resolver, resolved_cur, 0, mut budget, mut seen, mut out)
         },
         .Filter { expr } => step_filter_resolved(mut resolver, resolved_cur, expr, mut out),
-        .Prop { name } => {
-            let ctx = resolved_ctx(resolver)
-            step_prop(ctx, resolved_cur, name, mut out)
-        },
-        .Wildcard => {
-            let ctx = resolved_ctx(resolver)
-            step_wild(ctx, resolved_cur, mut out)
-        },
-        .Index { i } => {
-            let ctx = resolved_ctx(resolver)
-            step_index(ctx, resolved_cur, i, mut out)
-        },
-        .Slice { start, end } => {
-            let ctx = resolved_ctx(resolver)
-            step_slice(ctx, resolved_cur, start, end, mut out)
-        },
+        .Prop { name } => step_prop_resolved(resolver, resolved_cur, name, mut out),
+        .Wildcard => step_wild_resolved(resolver, resolved_cur, mut out),
+        .Index { i } => step_index_resolved(resolver, resolved_cur, i, mut out),
+        .Slice { start, end } => step_slice_resolved(resolver, resolved_cur, start, end, mut out),
         .UnionStr { keys } => {
-            let ctx = resolved_ctx(resolver)
             for k in keys {
-                step_prop(ctx, resolved_cur.clone_cursor(), k, mut out)
+                step_prop_resolved(resolver, resolved_cur.clone_cursor(), k, mut out)
             }
         },
         .UnionIdx { idxs } => {
-            let ctx = resolved_ctx(resolver)
             for i in idxs {
-                step_index(ctx, resolved_cur.clone_cursor(), i, mut out)
+                step_index_resolved(resolver, resolved_cur.clone_cursor(), i, mut out)
             }
         },
         .Key => step_key(resolved_cur, mut out),
@@ -692,7 +678,7 @@ priv fn Cursor.clone_cursor(c: Cursor) -> Cursor {
 }
 
 priv fn step_prop(ctx: EvalCtx, cur: Cursor, name: str, mut out: Vec<Cursor>) {
-    let loaded = ctx.docs[cur.doc].clone()
+    let loaded = ctx.docs[cur.doc]
     if bloodspec.node.get(loaded.doc, cur.node, name) is .Some(v) {
         if key_node_of(loaded.doc, cur.node, name) is .Some(kid) {
             out.push(Cursor {
@@ -707,8 +693,83 @@ priv fn step_prop(ctx: EvalCtx, cur: Cursor, name: str, mut out: Vec<Cursor>) {
     }
 }
 
+priv fn step_wild_resolved(resolver: bloodspec.ref.Resolver, cur: Cursor, mut out: Vec<Cursor>) {
+    let loaded = resolver.doc(cur.doc)
+    if bloodspec.node.is_map(loaded.doc, cur.node) {
+        let keys = bloodspec.node.map_keys(loaded.doc, cur.node)
+        let vals = bloodspec.node.map_values(loaded.doc, cur.node)
+        for i in 0..keys.len() {
+            let name = bloodspec.node.as_str(loaded.doc, keys[i]) ?? ""
+            out.push(Cursor {
+                doc: cur.doc,
+                node: vals[i],
+                json_path: append_prop(cur.json_path, name),
+                key_name: name,
+                key_node: .Some(keys[i]),
+                is_key: false,
+            })
+        }
+    } else if bloodspec.node.is_seq(loaded.doc, cur.node) {
+        let items = bloodspec.node.seq_items(loaded.doc, cur.node)
+        for i in 0..items.len() {
+            out.push(Cursor {
+                doc: cur.doc,
+                node: items[i],
+                json_path: append_index(cur.json_path, i.to_i64()),
+                key_name: "",
+                key_node: .None,
+                is_key: false,
+            })
+        }
+    }
+}
+
+priv fn step_index_resolved(resolver: bloodspec.ref.Resolver, cur: Cursor, i: i64, mut out: Vec<Cursor>) {
+    let loaded = resolver.doc(cur.doc)
+    if bloodspec.node.is_seq(loaded.doc, cur.node) {
+        let items = bloodspec.node.seq_items(loaded.doc, cur.node)
+        if resolve_index(i, items.len()) is .Some(idx) {
+            out.push(Cursor {
+                doc: cur.doc,
+                node: items[idx],
+                json_path: append_index(cur.json_path, idx.to_i64()),
+                key_name: "",
+                key_node: .None,
+                is_key: false,
+            })
+        }
+    }
+}
+
+priv fn step_slice_resolved(resolver: bloodspec.ref.Resolver, cur: Cursor, start: Option<i64>, end: Option<i64>, mut out: Vec<Cursor>) {
+    let loaded = resolver.doc(cur.doc)
+    if bloodspec.node.is_seq(loaded.doc, cur.node) {
+        let items = bloodspec.node.seq_items(loaded.doc, cur.node)
+        let n: i64 = items.len().to_i64()
+        let s: i64 = clamp_slice(start ?? 0, n)
+        let e: i64 = clamp_slice(end ?? n, n)
+        let i: i64 = s
+        while i < e {
+            if i >= 0 {
+                let idx: u64 = i.to_u64()
+                if idx < items.len() {
+                    out.push(Cursor {
+                        doc: cur.doc,
+                        node: items[idx],
+                        json_path: append_index(cur.json_path, i),
+                        key_name: "",
+                        key_node: .None,
+                        is_key: false,
+                    })
+                }
+            }
+            i += 1
+        }
+    }
+}
+
 priv fn step_wild(ctx: EvalCtx, cur: Cursor, mut out: Vec<Cursor>) {
-    let loaded = ctx.docs[cur.doc].clone()
+    let loaded = ctx.docs[cur.doc]
     if bloodspec.node.is_map(loaded.doc, cur.node) {
         let keys = bloodspec.node.map_keys(loaded.doc, cur.node)
         let vals = bloodspec.node.map_values(loaded.doc, cur.node)
@@ -739,7 +800,7 @@ priv fn step_wild(ctx: EvalCtx, cur: Cursor, mut out: Vec<Cursor>) {
 }
 
 priv fn step_index(ctx: EvalCtx, cur: Cursor, i: i64, mut out: Vec<Cursor>) {
-    let loaded = ctx.docs[cur.doc].clone()
+    let loaded = ctx.docs[cur.doc]
     if bloodspec.node.is_seq(loaded.doc, cur.node) {
         let items = bloodspec.node.seq_items(loaded.doc, cur.node)
         if resolve_index(i, items.len()) is .Some(idx) {
@@ -756,7 +817,7 @@ priv fn step_index(ctx: EvalCtx, cur: Cursor, i: i64, mut out: Vec<Cursor>) {
 }
 
 priv fn step_slice(ctx: EvalCtx, cur: Cursor, start: Option<i64>, end: Option<i64>, mut out: Vec<Cursor>) {
-    let loaded = ctx.docs[cur.doc].clone()
+    let loaded = ctx.docs[cur.doc]
     if bloodspec.node.is_seq(loaded.doc, cur.node) {
         let items = bloodspec.node.seq_items(loaded.doc, cur.node)
         let n: i64 = items.len().to_i64()
@@ -811,7 +872,7 @@ priv fn descend_wild(ctx: EvalCtx, cur: Cursor, depth: u64, mut budget: u64, mut
 }
 
 priv fn walk_children(ctx: EvalCtx, cur: Cursor, depth: u64, mut budget: u64, mut out: Vec<Cursor>, name: str, named: bool) {
-    let loaded = ctx.docs[cur.doc].clone()
+    let loaded = ctx.docs[cur.doc]
     if bloodspec.node.is_map(loaded.doc, cur.node) {
         let keys = bloodspec.node.map_keys(loaded.doc, cur.node)
         let vals = bloodspec.node.map_values(loaded.doc, cur.node)
@@ -862,10 +923,25 @@ priv fn descend_prop_resolved(mut resolver: bloodspec.ref.Resolver, cur: Cursor,
     let mark: u64 = seen.len()
     seen.push(key)
     budget -= 1
-    let ctx = resolved_ctx(resolver)
-    step_prop(ctx, cur.clone_cursor(), name, mut out)
+    step_prop_resolved(resolver, cur.clone_cursor(), name, mut out)
     walk_children_resolved(mut resolver, cur, name, true, depth, mut budget, mut seen, mut out)
     seen.truncate(mark)
+}
+
+priv fn step_prop_resolved(resolver: bloodspec.ref.Resolver, cur: Cursor, name: str, mut out: Vec<Cursor>) {
+    let loaded = resolver.doc(cur.doc)
+    if bloodspec.node.get(loaded.doc, cur.node, name) is .Some(v) {
+        if key_node_of(loaded.doc, cur.node, name) is .Some(kid) {
+            out.push(Cursor {
+                doc: cur.doc,
+                node: v,
+                json_path: append_prop(cur.json_path, name),
+                key_name: name.clone(),
+                key_node: .Some(kid),
+                is_key: false,
+            })
+        }
+    }
 }
 
 priv fn descend_wild_resolved(mut resolver: bloodspec.ref.Resolver, cur: Cursor, depth: u64, mut budget: u64, mut seen: Vec<str>, mut out: Vec<Cursor>) -> () needs { std.sys.Fs } {
@@ -885,12 +961,11 @@ priv fn descend_wild_resolved(mut resolver: bloodspec.ref.Resolver, cur: Cursor,
 }
 
 priv fn walk_children_resolved(mut resolver: bloodspec.ref.Resolver, cur: Cursor, name: str, named: bool, depth: u64, mut budget: u64, mut seen: Vec<str>, mut out: Vec<Cursor>) -> () needs { std.sys.Fs } {
-    let loaded = resolver.doc(cur.doc)
-    if bloodspec.node.is_map(loaded.doc, cur.node) {
-        let keys = bloodspec.node.map_keys(loaded.doc, cur.node)
-        let vals = bloodspec.node.map_values(loaded.doc, cur.node)
+    if bloodspec.node.is_map(resolver.doc(cur.doc).doc, cur.node) {
+        let keys = bloodspec.node.map_keys(resolver.doc(cur.doc).doc, cur.node)
+        let vals = bloodspec.node.map_values(resolver.doc(cur.doc).doc, cur.node)
         for i in 0..keys.len() {
-            let kn = bloodspec.node.as_str(loaded.doc, keys[i]) ?? ""
+            let kn = bloodspec.node.as_str(resolver.doc(cur.doc).doc, keys[i]) ?? ""
             let child = Cursor {
                 doc: cur.doc,
                 node: vals[i],
@@ -906,8 +981,8 @@ priv fn walk_children_resolved(mut resolver: bloodspec.ref.Resolver, cur: Cursor
                 descend_wild_resolved(mut resolver, resolved_child, depth + 1, mut budget, mut seen, mut out)
             }
         }
-    } else if bloodspec.node.is_seq(loaded.doc, cur.node) {
-        let items = bloodspec.node.seq_items(loaded.doc, cur.node)
+    } else if bloodspec.node.is_seq(resolver.doc(cur.doc).doc, cur.node) {
+        let items = bloodspec.node.seq_items(resolver.doc(cur.doc).doc, cur.node)
         for i in 0..items.len() {
             let child = Cursor {
                 doc: cur.doc,
@@ -928,12 +1003,11 @@ priv fn walk_children_resolved(mut resolver: bloodspec.ref.Resolver, cur: Cursor
 }
 
 priv fn step_filter_resolved(mut resolver: bloodspec.ref.Resolver, cur: Cursor, expr: FilterExpr, mut out: Vec<Cursor>) -> () needs { std.sys.Fs } {
-    let loaded = resolver.doc(cur.doc)
-    if bloodspec.node.is_map(loaded.doc, cur.node) {
-        let keys = bloodspec.node.map_keys(loaded.doc, cur.node)
-        let vals = bloodspec.node.map_values(loaded.doc, cur.node)
+    if bloodspec.node.is_map(resolver.doc(cur.doc).doc, cur.node) {
+        let keys = bloodspec.node.map_keys(resolver.doc(cur.doc).doc, cur.node)
+        let vals = bloodspec.node.map_values(resolver.doc(cur.doc).doc, cur.node)
         for i in 0..keys.len() {
-            let name = bloodspec.node.as_str(loaded.doc, keys[i]) ?? ""
+            let name = bloodspec.node.as_str(resolver.doc(cur.doc).doc, keys[i]) ?? ""
             let child = Cursor {
                 doc: cur.doc,
                 node: vals[i],
@@ -948,8 +1022,8 @@ priv fn step_filter_resolved(mut resolver: bloodspec.ref.Resolver, cur: Cursor, 
                 out.push(resolved_child)
             }
         }
-    } else if bloodspec.node.is_seq(loaded.doc, cur.node) {
-        let items = bloodspec.node.seq_items(loaded.doc, cur.node)
+    } else if bloodspec.node.is_seq(resolver.doc(cur.doc).doc, cur.node) {
+        let items = bloodspec.node.seq_items(resolver.doc(cur.doc).doc, cur.node)
         for i in 0..items.len() {
             let child = Cursor {
                 doc: cur.doc,
@@ -977,7 +1051,7 @@ priv fn visit_key(doc: u64, node: yaml.NodeId) -> str {
 }
 
 priv fn step_filter(ctx: EvalCtx, cur: Cursor, expr: FilterExpr, mut out: Vec<Cursor>) {
-    let loaded = ctx.docs[cur.doc].clone()
+    let loaded = ctx.docs[cur.doc]
     if bloodspec.node.is_map(loaded.doc, cur.node) {
         let keys = bloodspec.node.map_keys(loaded.doc, cur.node)
         let vals = bloodspec.node.map_values(loaded.doc, cur.node)
@@ -1142,8 +1216,8 @@ priv fn is_truthy_node(doc: yaml.Doc, id: yaml.NodeId) -> bool {
 }
 
 priv fn hit_of(ctx: EvalCtx, cur: Cursor) -> Hit {
-    let loaded = ctx.docs[cur.doc].clone()
-    let loc = bloodspec.node.loc_of(loaded, ctx.offsets[cur.doc].clone(), cur.node)
+    let loaded = ctx.docs[cur.doc]
+    let loc = bloodspec.node.loc_of(loaded, ctx.offsets[cur.doc], cur.node)
     Hit {
         doc_path: loaded.path.clone(),
         doc: cur.doc,

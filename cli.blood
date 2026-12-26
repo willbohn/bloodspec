@@ -88,8 +88,7 @@ priv fn apply_ruleset(mut resolver: bloodspec.ref.Resolver, doc_idx: u64, rulese
 }
 
 priv fn apply_check(mut resolver: bloodspec.ref.Resolver, rules_idx: u64, rule: bloodspec.ruleset.Rule, check: bloodspec.ruleset.Check, hit: bloodspec.jsonpath.Hit, mut diags: Vec<bloodspec.diag.Diagnostic>) -> () needs { std.sys.Fs } {
-    let loaded = resolver.doc(hit.doc)
-    let targets = resolve_targets(loaded.doc, hit, check.field)
+    let targets = resolve_targets(resolver.doc(hit.doc).doc, hit, check.field)
     for target in targets {
         apply_target(mut resolver, rules_idx, rule, check, hit, target, mut diags)
     }
@@ -97,13 +96,12 @@ priv fn apply_check(mut resolver: bloodspec.ref.Resolver, rules_idx: u64, rule: 
 
 priv fn apply_target(mut resolver: bloodspec.ref.Resolver, rules_idx: u64, rule: bloodspec.ruleset.Rule, check: bloodspec.ruleset.Check, hit: bloodspec.jsonpath.Hit, target: Target, mut diags: Vec<bloodspec.diag.Diagnostic>) -> () needs { std.sys.Fs } {
     let eval = eval_target(mut resolver, hit.doc, target, rule.resolved)
-    let loaded = resolver.doc(eval.doc)
-    let outcome = run_function(mut resolver, rules_idx, eval.doc, loaded.doc, eval.node, check)
+    let outcome = run_function(mut resolver, rules_idx, eval.doc, eval.node, check)
     if outcome.errors.is_empty() {
         return
     }
     let property = target.property.clone()
-    let value = bloodspec.functions.print_value(loaded.doc, eval.node)
+    let value = bloodspec.functions.print_value(resolver.doc(eval.doc).doc, eval.node)
     let path = hit.json_path.clone()
     let span_loaded = resolver.doc(hit.doc)
     let offsets = resolver.offsets[hit.doc].clone()
@@ -196,23 +194,23 @@ priv fn eval_target(mut resolver: bloodspec.ref.Resolver, doc_idx: u64, target: 
     }
 }
 
-priv fn run_function(mut resolver: bloodspec.ref.Resolver, rules_idx: u64, inst_doc: u64, doc: yaml.Doc, node: Option<yaml.NodeId>, check: bloodspec.ruleset.Check) -> bloodspec.functions.Outcome needs { std.sys.Fs } {
+priv fn run_function(mut resolver: bloodspec.ref.Resolver, rules_idx: u64, inst_doc: u64, node: Option<yaml.NodeId>, check: bloodspec.ruleset.Check) -> bloodspec.functions.Outcome needs { std.sys.Fs } {
     if check.function == "truthy" {
-        bloodspec.functions.truthy(doc, node)
+        bloodspec.functions.truthy(resolver.doc(inst_doc).doc, node)
     } else if check.function == "falsy" {
-        bloodspec.functions.falsy(doc, node)
+        bloodspec.functions.falsy(resolver.doc(inst_doc).doc, node)
     } else if check.function == "defined" {
         bloodspec.functions.defined(node)
     } else if check.function == "undefined" {
         bloodspec.functions.undefined(node)
     } else if check.function == "pattern" {
-        bloodspec.functions.pattern(doc, node, check.pattern)
+        bloodspec.functions.pattern(resolver.doc(inst_doc).doc, node, check.pattern)
     } else if check.function == "casing" {
-        bloodspec.functions.casing(doc, node, check.casing)
+        bloodspec.functions.casing(resolver.doc(inst_doc).doc, node, check.casing)
     } else if check.function == "enumeration" {
-        bloodspec.functions.enumeration(doc, node, check.enumeration)
+        bloodspec.functions.enumeration(resolver.doc(inst_doc).doc, node, check.enumeration)
     } else if check.function == "length" {
-        bloodspec.functions.length(doc, node, check.length)
+        bloodspec.functions.length(resolver.doc(inst_doc).doc, node, check.length)
     } else if check.function == "schema" {
         if check.schema is .Some(opts) {
             let patched = bloodspec.functions.SchemaOpts { schema_doc: rules_idx, schema: opts.schema, dialect: opts.dialect }
@@ -221,9 +219,9 @@ priv fn run_function(mut resolver: bloodspec.ref.Resolver, rules_idx: u64, inst_
             bloodspec.functions.Outcome { errors: ["schema function is missing options"] }
         }
     } else if check.function == "alphabetical" {
-        bloodspec.functions.alphabetical(doc, node, check.keyed_by)
+        bloodspec.functions.alphabetical(resolver.doc(inst_doc).doc, node, check.keyed_by)
     } else if check.function == "xor" {
-        bloodspec.functions.xor(doc, node, check.xor_props)
+        bloodspec.functions.xor(resolver.doc(inst_doc).doc, node, check.xor_props)
     } else {
         bloodspec.functions.Outcome { errors: ["unknown function"] }
     }

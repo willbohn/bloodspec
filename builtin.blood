@@ -344,9 +344,10 @@ priv fn check_operation_parameters(mut resolver: bloodspec.ref.Resolver, doc_idx
                 if items.len() >= 2 {
                     let seen: Vec<str> = []
                     for i in 0..items.len() {
+                        let is_ref = bloodspec.node.ref_of(resolver.doc(doc_idx).doc, items[i]) is .Some(_)
                         let resolved = resolve_node(mut resolver, doc_idx, items[i])
                         let pdoc = resolver.doc(resolved.doc)
-                        if bloodspec.node.ref_of(loaded.doc, items[i]) is .Some(_) {
+                        if is_ref {
                             continue
                         }
                         if bloodspec.node.is_map(pdoc.doc, resolved.node) {
@@ -477,7 +478,7 @@ priv fn check_path_params(mut resolver: bloodspec.ref.Resolver, doc_idx: u64, ro
     let normalized: Vec<str> = []
     let originals: Vec<str> = []
     for i in 0..keys.len() {
-        let path = bloodspec.node.as_str(loaded.doc, keys[i]) ?? ""
+        let path = bloodspec.node.as_str(resolver.doc(doc_idx).doc, keys[i]) ?? ""
         let item = vals[i]
         let templ = path_templates(path)
         let norm = normalize_path(path)
@@ -499,11 +500,12 @@ priv fn check_path_params(mut resolver: bloodspec.ref.Resolver, doc_idx: u64, ro
             }
         }
         let top = collect_path_params(mut resolver, doc_idx, item, bloodspec.ptr.push_token("/paths", path), rule, mut diags)
-        if bloodspec.node.is_map(loaded.doc, item) {
-            for mk in bloodspec.node.map_keys(loaded.doc, item) {
-                let method = bloodspec.node.as_str(loaded.doc, mk) ?? ""
+        if bloodspec.node.is_map(resolver.doc(doc_idx).doc, item) {
+            let method_keys = bloodspec.node.map_keys(resolver.doc(doc_idx).doc, item)
+            for mk in method_keys {
+                let method = bloodspec.node.as_str(resolver.doc(doc_idx).doc, mk) ?? ""
                 if is_method(method) {
-                    if bloodspec.node.get(loaded.doc, item, method) is .Some(op) {
+                    if bloodspec.node.get(resolver.doc(doc_idx).doc, item, method) is .Some(op) {
                         let op_ptr = bloodspec.ptr.push_token(bloodspec.ptr.push_token("/paths", path), method)
                         let op_params = collect_path_params(mut resolver, doc_idx, op, op_ptr, rule, mut diags)
                         let defined = merge_names(top.names, op_params.names)
@@ -807,14 +809,15 @@ priv fn collect_ops_from(mut resolver: bloodspec.ref.Resolver, doc_idx: u64, roo
             let keys = bloodspec.node.map_keys(loaded.doc, paths)
             let vals = bloodspec.node.map_values(loaded.doc, paths)
             for i in 0..keys.len() {
-                let path = bloodspec.node.as_str(loaded.doc, keys[i]) ?? ""
+                let path = bloodspec.node.as_str(resolver.doc(doc_idx).doc, keys[i]) ?? ""
                 let item_res = resolve_node(mut resolver, doc_idx, vals[i])
-                let idoc = resolver.doc(item_res.doc)
-                if bloodspec.node.is_map(idoc.doc, item_res.node) {
-                    for mk in bloodspec.node.map_keys(idoc.doc, item_res.node) {
-                        let method = bloodspec.node.as_str(idoc.doc, mk) ?? ""
+                let item_is_map = bloodspec.node.is_map(resolver.doc(item_res.doc).doc, item_res.node)
+                if item_is_map {
+                    let method_keys = bloodspec.node.map_keys(resolver.doc(item_res.doc).doc, item_res.node)
+                    for mk in method_keys {
+                        let method = bloodspec.node.as_str(resolver.doc(item_res.doc).doc, mk) ?? ""
                         if is_method(method) {
-                            if bloodspec.node.get(idoc.doc, item_res.node, method) is .Some(op) {
+                            if bloodspec.node.get(resolver.doc(item_res.doc).doc, item_res.node, method) is .Some(op) {
                                 let op_res = resolve_node(mut resolver, item_res.doc, op)
                                 let base = bloodspec.ptr.push_token("/$field", path)
                                 out.push(Op {

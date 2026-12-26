@@ -221,3 +221,52 @@ test "resolved filter traverses refs" {
         assert hits.len() == 1
     }
 }
+
+test "fuzz jsonpath parse arbitrary expressions" (seed: u64, mut t: std.Tape) {
+    let expr = t.utf8(96)
+    let parsed: bool = false
+    try {
+        let q = parse(expr)?
+        parsed = q.source == expr
+    } catch {
+        PathError.Invalid { msg, .. } => {
+            parsed = !msg.is_empty()
+        },
+    }
+    assert parsed
+}
+
+test "fuzz jsonpath eval non-ascii keys" (seed: u64, mut t: std.Tape) {
+    let key = t.utf8(24)
+    let src: str = "{\""
+    src.push(key.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n"))
+    src.push("\":1}")
+    let finished: bool = false
+    try {
+        let loaded = load_src(src)?
+        let expr = t.utf8(48)
+        try {
+            let q = parse(expr)?
+            let hits = eval_doc(loaded, q)
+            finished = hits.len() < 1_000_000
+        } catch {
+            PathError.Invalid { msg, .. } => {
+                finished = !msg.is_empty()
+            },
+        }
+    } catch {
+        bloodspec.load.LoadError.Io { .. } => {
+            finished = false
+        },
+        bloodspec.load.LoadError.Utf8 { path } => {
+            finished = path == "t.yaml"
+        },
+        bloodspec.load.LoadError.Parse { msg, .. } => {
+            finished = !msg.is_empty()
+        },
+        bloodspec.load.LoadError.AliasBudget { path } => {
+            finished = path == "t.yaml"
+        },
+    }
+    assert finished
+}

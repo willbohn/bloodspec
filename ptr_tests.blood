@@ -62,3 +62,60 @@ test "missing token is Missing" {
     }
     assert failed
 }
+
+test "fuzz json pointer parse arbitrary strings" (seed: u64, mut t: std.Tape) {
+    let raw = t.utf8(64)
+    let parsed: bool = false
+    try {
+        let p = parse(raw)?
+        parsed = p.tokens.len() < 10_000
+    } catch {
+        PtrError.Invalid { msg } => {
+            parsed = !msg.is_empty()
+        },
+        PtrError.Missing { token } => {
+            parsed = token.len() < 10_000
+        },
+    }
+    try {
+        let f = parse_fragment(raw)?
+        parsed = parsed && f.tokens.len() < 10_000
+    } catch {
+        PtrError.Invalid { msg } => {
+            parsed = parsed && !msg.is_empty()
+        },
+        PtrError.Missing { token } => {
+            parsed = parsed && token.len() < 10_000
+        },
+    }
+    assert parsed
+}
+
+test "fuzz json pointer percent escapes and eval" (seed: u64, mut t: std.Tape) {
+    let raw = t.utf8(48)
+    let loaded = bloodspec.load.load_bytes_with("t.json", "{\"a/b\":1,\"m~n\":[0,1],\"café\":true}", bloodspec.load.default_options())?
+    let root = loaded.doc.root_id() ?? yaml.NodeId { idx: 0 }
+    let finished: bool = false
+    try {
+        let p = parse_fragment(raw)?
+        try {
+            let node = eval(loaded.doc, root, p)?
+            finished = node.idx.to_u64() < loaded.doc.node_count()
+        } catch {
+            PtrError.Invalid { msg } => {
+                finished = !msg.is_empty()
+            },
+            PtrError.Missing { token } => {
+                finished = token.len() < 10_000
+            },
+        }
+    } catch {
+        PtrError.Invalid { msg } => {
+            finished = !msg.is_empty()
+        },
+        PtrError.Missing { token } => {
+            finished = token.len() < 10_000
+        },
+    }
+    assert finished
+}

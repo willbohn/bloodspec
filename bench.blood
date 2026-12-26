@@ -1,0 +1,207 @@
+/// Microbenchmarks for load, JSONPath, `$ref` resolution, and a full lint pass.
+namespace bloodspec
+
+const BENCH_YAML: str = """
+openapi: 3.0.3
+info:
+  title: Bench
+  version: 1.0.0
+  description: microbenchmark fixture
+paths:
+  /pets:
+    get:
+      operationId: listPets
+      summary: List pets
+      tags: [pets]
+      parameters:
+        - name: limit
+          in: query
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema:
+                $$ref: '#/components/schemas/Pet'
+components:
+  schemas:
+    Pet:
+      type: object
+      properties:
+        id:
+          type: integer
+        name:
+          type: string
+"""
+
+const BENCH_JSON: str = "{\"openapi\":\"3.0.3\",\"info\":{\"title\":\"Bench\",\"version\":\"1.0.0\"},\"paths\":{\"/pets\":{\"get\":{\"operationId\":\"listPets\",\"responses\":{\"200\":{\"description\":\"ok\"}}}}}}"
+
+/// Parse a small OpenAPI YAML document.
+pub fn bench_load_yaml(mut b: std.perf.Bencher) -> u64 {
+    let bytes: [u8] = BENCH_YAML
+    let acc: u64 = 0
+    while b.step() {
+        try {
+            let loaded = bloodspec.load.load_bytes_with("bench.yaml", bytes, bloodspec.load.default_options())?
+            acc = loaded.doc.node_count()
+        } catch {
+            bloodspec.load.LoadError.Io { .. } => {
+                acc = 0
+            },
+            bloodspec.load.LoadError.Utf8 { .. } => {
+                acc = 0
+            },
+            bloodspec.load.LoadError.Parse { .. } => {
+                acc = 0
+            },
+            bloodspec.load.LoadError.AliasBudget { .. } => {
+                acc = 0
+            },
+        }
+    }
+    acc.black_box()
+}
+
+/// Parse a small OpenAPI JSON document.
+pub fn bench_load_json(mut b: std.perf.Bencher) -> u64 {
+    let bytes: [u8] = BENCH_JSON
+    let acc: u64 = 0
+    while b.step() {
+        try {
+            let loaded = bloodspec.load.load_bytes_with("bench.json", bytes, bloodspec.load.default_options())?
+            acc = loaded.doc.node_count()
+        } catch {
+            bloodspec.load.LoadError.Io { .. } => {
+                acc = 0
+            },
+            bloodspec.load.LoadError.Utf8 { .. } => {
+                acc = 0
+            },
+            bloodspec.load.LoadError.Parse { .. } => {
+                acc = 0
+            },
+            bloodspec.load.LoadError.AliasBudget { .. } => {
+                acc = 0
+            },
+        }
+    }
+    acc.black_box()
+}
+
+/// Parse and evaluate a JSONPath query against the YAML fixture.
+pub fn bench_jsonpath(mut b: std.perf.Bencher) -> u64 {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let loaded = bloodspec.load.load_bytes_with("bench.yaml", BENCH_YAML, bloodspec.load.default_options()) catch {
+            bloodspec.load.LoadError.Io { .. } => {
+                return 0
+            },
+            bloodspec.load.LoadError.Utf8 { .. } => {
+                return 0
+            },
+            bloodspec.load.LoadError.Parse { .. } => {
+                return 0
+            },
+            bloodspec.load.LoadError.AliasBudget { .. } => {
+                return 0
+            },
+        }
+        let r = bloodspec.ref.Resolver.new() catch {
+            std.sys.IoError { .. } => {
+                return 0
+            },
+        }
+        let idx = r.add_doc(move loaded)
+        let acc: u64 = 0
+        while b.step() {
+            try {
+                let q = bloodspec.jsonpath.parse("$.paths[*][get,post].responses[*]")?
+                acc = bloodspec.jsonpath.eval_resolved(mut r, idx, q, false).len()
+            } catch {
+                bloodspec.jsonpath.PathError.Invalid { .. } => {
+                    acc = 0
+                },
+            }
+        }
+        acc.black_box()
+    }
+}
+
+/// Resolve a local `$ref` against the YAML fixture.
+pub fn bench_ref_resolve(mut b: std.perf.Bencher) -> u64 {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let acc: u64 = 0
+        while b.step() {
+            try {
+                let loaded = bloodspec.load.load_bytes_with("bench.yaml", BENCH_YAML, bloodspec.load.default_options())?
+                let r = bloodspec.ref.Resolver.new()?
+                let idx = r.add_doc(move loaded)
+                let target = r.resolve(idx, "#/components/schemas/Pet")?
+                let done = r.deref(target)?
+                acc = done.node.idx.to_u64()
+                acc = target.node.idx.to_u64()
+            } catch {
+                bloodspec.load.LoadError.Io { .. } => {
+                    acc = 0
+                },
+                bloodspec.load.LoadError.Utf8 { .. } => {
+                    acc = 0
+                },
+                bloodspec.load.LoadError.Parse { .. } => {
+                    acc = 0
+                },
+                bloodspec.load.LoadError.AliasBudget { .. } => {
+                    acc = 0
+                },
+                std.sys.IoError { .. } => {
+                    acc = 0
+                },
+                bloodspec.ref.RefError.InvalidPointer { .. } => {
+                    acc = 0
+                },
+                bloodspec.ref.RefError.Unresolved { .. } => {
+                    acc = 0
+                },
+                bloodspec.ref.RefError.Cycle { .. } => {
+                    acc = 0
+                },
+                bloodspec.ref.RefError.Remote { .. } => {
+                    acc = 0
+                },
+                bloodspec.ref.RefError.Load { .. } => {
+                    acc = 0
+                },
+                bloodspec.ref.RefError.Depth => {
+                    acc = 0
+                },
+                bloodspec.ref.RefError.Expansion => {
+                    acc = 0
+                },
+            }
+        }
+        acc.black_box()
+    }
+}
+
+/// Full lint of the YAML fixture, including structural checks and `oas:recommended`.
+pub fn bench_lint(mut b: std.perf.Bencher) -> u64 {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.write("bench.yaml", std.bytes.of_str(BENCH_YAML)) catch {
+            std.sys.IoError { .. } => {
+                return 0
+            },
+        }
+        std.sys.Env.Test.push_arg("lint")
+        std.sys.Env.Test.push_arg("--fail-severity")
+        std.sys.Env.Test.push_arg("hint")
+        std.sys.Env.Test.push_arg("bench.yaml")
+        let acc: u64 = 0
+        while b.step() {
+            let code = run()
+            assert code == 0 || code == 1
+            acc = code.to_u64()
+        }
+        acc.black_box()
+    }
+}

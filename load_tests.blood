@@ -289,3 +289,47 @@ test "stdin load uses Capture bytes" {
         assert doc.doc.get(root, "openapi") is .Some(_)
     }
 }
+
+priv fn load_accepts_or_fails(bytes: [u8]) {
+    try {
+        let _ = load_bytes_with("fuzz", bytes, default_options())?
+    } catch {
+        LoadError.Io { .. } => {
+            assert false
+        },
+        LoadError.Utf8 { path } => {
+            assert path == "fuzz"
+        },
+        LoadError.Parse { path, msg, .. } => {
+            assert path == "fuzz" && !msg.is_empty()
+        },
+        LoadError.AliasBudget { path } => {
+            assert path == "fuzz"
+        },
+    }
+}
+
+test "fuzz load arbitrary bytes" (seed: u64, mut t: std.Tape) {
+    let bytes = t.bytes(512)
+    load_accepts_or_fails(bytes.view_of())
+}
+
+test "fuzz load utf8 and non-ascii text" (seed: u64, mut t: std.Tape) {
+    let src = t.utf8(256)
+    let bytes: [u8] = src
+    load_accepts_or_fails(bytes)
+}
+
+test "fuzz load deeply nested json" (seed: u64, mut t: std.Tape) {
+    let depth = t.uint_span(0, 160)
+    let src: str = ""
+    for _ in 0..depth {
+        src.push("[")
+    }
+    src.push("1")
+    for _ in 0..depth {
+        src.push("]")
+    }
+    let bytes: [u8] = src
+    load_accepts_or_fails(bytes)
+}

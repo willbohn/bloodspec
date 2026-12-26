@@ -1,0 +1,8 @@
+{
+  "name": "bloodspec-benchmarks",
+  "private": true,
+  "description": "Pinned local install of @stoplight/spectral-cli for bloodspec benchmarks.",
+  "dependencies": {
+    "@stoplight/spectral-cli": "6.17.1"
+  }
+}

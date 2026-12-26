@@ -25,6 +25,8 @@ jobs:
         run: blood check
       - name: Test
         run: blood test
+      - name: Fuzz
+        run: blood test --fuzz 25 -k fuzz
       - name: Lint
         run: blood lint
       - name: Build

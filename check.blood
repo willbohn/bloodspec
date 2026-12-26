@@ -71,21 +71,25 @@ priv fn schema_dialect(loaded: bloodspec.load.LoadedDoc) -> bloodspec.schema.Dia
 }
 
 priv fn walk_schema_refs(mut resolver: bloodspec.ref.Resolver, doc_idx: u64, dialect: bloodspec.schema.Dialect, mut diags: Vec<bloodspec.diag.Diagnostic>) -> () needs { std.sys.Fs } {
-    let loaded = resolver.doc(doc_idx)
-    let n: u64 = loaded.doc.node_count()
+    let n: u64 = resolver.doc(doc_idx).doc.node_count()
     for i in 0..n {
         let id = yaml.NodeId { idx: i.to_u32() }
-        if loaded.doc.kind(id) is .Map {
-            if bloodspec.node.ref_of(loaded.doc, id) is .Some(raw) {
+        let raw: Option<str> = if resolver.doc(doc_idx).doc.kind(id) is .Map {
+            bloodspec.node.ref_of(resolver.doc(doc_idx).doc, id)
+        } else {
+            .None
+        }
+        if raw is .Some(target_ref) {
                 resolver.reset_stack()
                 try {
-                    let t = resolver.resolve(doc_idx, raw)?
+                    let t = resolver.resolve(doc_idx, target_ref)?
                     let d = resolver.deref(t)?
                     if d.doc != doc_idx {
                         bloodspec.schema.validate_schema(mut resolver, d.doc, d.node, dialect, mut diags)
                     }
                 } catch {
                     err => {
+                        let loaded = resolver.doc(doc_idx)
                         let loc = bloodspec.node.loc_of(loaded, resolver.offsets[doc_idx].clone(), bloodspec.node.ref_node(loaded.doc, id) ?? id)
                         diags.push(bloodspec.diag.Diagnostic {
                             path: loaded.path.clone(),
@@ -96,7 +100,6 @@ priv fn walk_schema_refs(mut resolver: bloodspec.ref.Resolver, doc_idx: u64, dia
                         })
                     },
                 }
-            }
         }
     }
 }
