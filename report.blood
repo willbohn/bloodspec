@@ -1,0 +1,52 @@
+/// Severity ranking, SARIF level mapping, and fail-severity exit decisions.
+namespace bloodspec.report
+
+/// SARIF 2.1.0 level for a bloodspec severity name.
+pub fn sarif_level(severity: str) -> str {
+    if severity == "error" {
+        "error"
+    } else if severity == "warn" {
+        "warning"
+    } else {
+        "note"
+    }
+}
+
+/// Rank of a severity name. Unknown names rank as error.
+pub fn rank(severity: str) -> u64 {
+    if severity == "hint" {
+        1
+    } else if severity == "info" {
+        2
+    } else if severity == "warn" {
+        3
+    } else if severity == "off" {
+        0
+    } else {
+        4
+    }
+}
+
+/// `true` when any diagnostic meets or exceeds `fail_severity`.
+pub fn should_fail(diags: Vec<bloodspec.diag.Diagnostic>, fail_severity: str) -> bool {
+    let threshold = rank(fail_severity)
+    let failed: bool = false
+    for d in diags {
+        if rank(d.severity) >= threshold {
+            failed = true
+        }
+    }
+    failed
+}
+
+/// Builds a diagnostic from a ruleset load or validation failure.
+pub fn from_ruleset_error(err: bloodspec.ruleset.RulesetError) -> bloodspec.diag.Diagnostic {
+    bloodspec.diag.Diagnostic {
+        path: err.path.clone(),
+        line: err.line,
+        col: err.col,
+        code: err.code.clone(),
+        message: err.message.clone(),
+        severity: "error",
+    }
+}

@@ -1,0 +1,498 @@
+/// Spectral-compatible YAML/JSON ruleset loader and structural validation.
+namespace bloodspec.ruleset
+
+/// Rule severity after parsing names and Spectral numeric codes.
+@derive(Copy, Eq) pub enum Severity {
+    Error
+    Warn
+    Info
+    Hint
+    Off
+}
+
+/// One compiled `then` check.
+pub struct Check {
+    pub field: Option<str>
+    pub function: str
+    pub pattern: bloodspec.functions.PatternOpts
+    pub casing: bloodspec.functions.CasingOpts
+    pub enumeration: Vec<bloodspec.functions.EnumVal>
+    pub length: bloodspec.functions.LengthOpts
+    pub schema: Option<bloodspec.functions.SchemaOpts>
+    pub keyed_by: Option<str>
+    pub xor_props: Vec<str>
+}
+
+/// One compiled rule.
+pub struct Rule {
+    pub id: str
+    pub description: str
+    pub message: Option<str>
+    pub severity: Severity
+    pub given: Vec<bloodspec.jsonpath.Query>
+    pub resolved: bool
+    pub checks: Vec<Check>
+}
+
+/// A loaded and validated ruleset.
+pub struct Ruleset {
+    pub loaded: bloodspec.load.LoadedDoc
+    pub rules: Vec<Rule>
+}
+
+/// Failure while loading or validating a ruleset.
+pub struct RulesetError {
+    pub path: str
+    pub line: u64
+    pub col: u64
+    pub code: str
+    pub message: str
+}
+
+/// Loads `path` as YAML or JSON and validates the Spectral ruleset shape.
+pub fn load_path(path: str) -> Ruleset needs { std.sys.Fs } fails { RulesetError } {
+    try {
+        let loaded = bloodspec.load.load_path(path)?
+        parse_loaded(move loaded)?
+    } catch {
+        bloodspec.load.LoadError.Io { path: p, kind } => fail load_fail(p, 1, 1, "io", "cannot read $p ($kind)"),
+        bloodspec.load.LoadError.Utf8 { path: p } => fail load_fail(p, 1, 1, "utf8", "$p is not valid UTF-8"),
+        bloodspec.load.LoadError.Parse { path: p, line, col, msg, .. } => fail load_fail(p, line, col, "syntax", msg),
+        bloodspec.load.LoadError.AliasBudget { path: p } => fail load_fail(p, 1, 1, "alias_limit", "$p exceeds the alias expansion budget"),
+        err => fail err,
+    }
+}
+
+/// Parses an already loaded ruleset document.
+pub fn parse_loaded(move loaded: bloodspec.load.LoadedDoc) -> Ruleset fails { RulesetError } {
+    let offsets = bloodspec.node.index_offsets(loaded)
+    let root = loaded.doc.root_id() ?? yaml.NodeId { idx: 0 }
+    if !bloodspec.node.is_map(loaded.doc, root) {
+        fail at_node(loaded, offsets, root, "ruleset", "ruleset must be a mapping")
+    }
+    if bloodspec.node.get(loaded.doc, root, "rules") is .None {
+        fail at_node(loaded, offsets, root, "ruleset", "ruleset is missing 'rules'")
+    }
+    let rules_node = bloodspec.node.get(loaded.doc, root, "rules") ?? root
+    if !bloodspec.node.is_map(loaded.doc, rules_node) {
+        fail at_node(loaded, offsets, rules_node, "ruleset", "'rules' must be a mapping")
+    }
+    let rules: Vec<Rule> = []
+    let keys = bloodspec.node.map_keys(loaded.doc, rules_node)
+    let vals = bloodspec.node.map_values(loaded.doc, rules_node)
+    for i in 0..keys.len() {
+        let id = bloodspec.node.as_str(loaded.doc, keys[i]) ?? ""
+        rules.push(parse_rule(loaded, offsets, id, vals[i])?)
+    }
+    Ruleset { loaded, rules }
+}
+
+/// Severity name used in diagnostics.
+pub fn Severity.name(s: Severity) -> str {
+    match s {
+        .Error => "error",
+        .Warn => "warn",
+        .Info => "info",
+        .Hint => "hint",
+        .Off => "off",
+    }
+}
+
+/// Rank used by `--fail-severity`. Higher is more severe.
+pub fn Severity.rank(s: Severity) -> u64 {
+    match s {
+        .Off => 0,
+        .Hint => 1,
+        .Info => 2,
+        .Warn => 3,
+        .Error => 4,
+    }
+}
+
+/// Parses a `--fail-severity` flag.
+pub fn parse_fail_severity(name: str) -> Option<Severity> {
+    if name == "error" {
+        .Some(.Error)
+    } else if name == "warn" {
+        .Some(.Warn)
+    } else if name == "info" {
+        .Some(.Info)
+    } else if name == "hint" {
+        .Some(.Hint)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_rule(loaded: bloodspec.load.LoadedDoc, offsets: Vec<u64>, id: str, node: yaml.NodeId) -> Rule fails { RulesetError } {
+    if !bloodspec.node.is_map(loaded.doc, node) {
+        fail at_node(loaded, offsets, node, "ruleset", "rule '$id' must be a mapping")
+    }
+    let description = string_field(loaded.doc, node, "description") ?? ""
+    let message = string_field(loaded.doc, node, "message")
+    let severity = parse_severity(loaded, offsets, node)?
+    if bloodspec.node.get(loaded.doc, node, "given") is .None {
+        fail at_node(loaded, offsets, node, "ruleset", "rule '$id' is missing 'given'")
+    }
+    let given_node = bloodspec.node.get(loaded.doc, node, "given") ?? node
+    let given = parse_given(loaded, offsets, given_node)?
+    let resolved: bool = if bloodspec.node.get(loaded.doc, node, "resolved") is .Some(r) {
+        if bloodspec.node.as_bool(loaded.doc, r) is .Some(b) {
+            b
+        } else {
+            fail at_node(loaded, offsets, r, "ruleset", "rule '$id' resolved must be a boolean")
+        }
+    } else {
+        true
+    }
+    if bloodspec.node.get(loaded.doc, node, "then") is .None {
+        fail at_node(loaded, offsets, node, "ruleset", "rule '$id' is missing 'then'")
+    }
+    let then_node = bloodspec.node.get(loaded.doc, node, "then") ?? node
+    let checks = parse_then(loaded, offsets, then_node)?
+    Rule { id: id.clone(), description, message, severity, given, resolved, checks }
+}
+
+priv fn parse_given(loaded: bloodspec.load.LoadedDoc, offsets: Vec<u64>, node: yaml.NodeId) -> Vec<bloodspec.jsonpath.Query> fails { RulesetError } {
+    let out: Vec<bloodspec.jsonpath.Query> = []
+    if bloodspec.node.json_type(loaded.doc, node) == "string" {
+        out.push(parse_one_given(loaded, offsets, node)?)
+    } else if bloodspec.node.is_seq(loaded.doc, node) {
+        let items = bloodspec.node.seq_items(loaded.doc, node)
+        if items.is_empty() {
+            fail at_node(loaded, offsets, node, "ruleset", "'given' sequence must not be empty")
+        }
+        for it in items {
+            out.push(parse_one_given(loaded, offsets, it)?)
+        }
+    } else {
+        fail at_node(loaded, offsets, node, "ruleset", "'given' must be a JSONPath string or sequence")
+    }
+    out
+}
+
+priv fn parse_one_given(loaded: bloodspec.load.LoadedDoc, offsets: Vec<u64>, node: yaml.NodeId) -> bloodspec.jsonpath.Query fails { RulesetError } {
+    if bloodspec.node.as_str(loaded.doc, node) is .Some(expr) {
+        try {
+            bloodspec.jsonpath.parse(expr)?
+        } catch {
+            err => fail at_node(loaded, offsets, node, "jsonpath", err.message()),
+        }
+    } else {
+        fail at_node(loaded, offsets, node, "ruleset", "JSONPath must be a string")
+    }
+}
+
+priv fn parse_then(loaded: bloodspec.load.LoadedDoc, offsets: Vec<u64>, node: yaml.NodeId) -> Vec<Check> fails { RulesetError } {
+    let out: Vec<Check> = []
+    if bloodspec.node.is_map(loaded.doc, node) {
+        out.push(parse_check(loaded, offsets, node)?)
+    } else if bloodspec.node.is_seq(loaded.doc, node) {
+        let items = bloodspec.node.seq_items(loaded.doc, node)
+        if items.is_empty() {
+            fail at_node(loaded, offsets, node, "ruleset", "'then' sequence must not be empty")
+        }
+        for it in items {
+            out.push(parse_check(loaded, offsets, it)?)
+        }
+    } else {
+        fail at_node(loaded, offsets, node, "ruleset", "'then' must be a check or sequence of checks")
+    }
+    out
+}
+
+priv fn parse_check(loaded: bloodspec.load.LoadedDoc, offsets: Vec<u64>, node: yaml.NodeId) -> Check fails { RulesetError } {
+    if !bloodspec.node.is_map(loaded.doc, node) {
+        fail at_node(loaded, offsets, node, "ruleset", "then check must be a mapping")
+    }
+    let field = string_field(loaded.doc, node, "field")
+    if bloodspec.node.get(loaded.doc, node, "function") is .None {
+        fail at_node(loaded, offsets, node, "ruleset", "then check is missing 'function'")
+    }
+    let fn_node = bloodspec.node.get(loaded.doc, node, "function") ?? node
+    let function = bloodspec.node.as_str(loaded.doc, fn_node) ?? ""
+    if !bloodspec.functions.is_known(function) {
+        fail at_node(loaded, offsets, fn_node, "unknown_function", "unknown function '$function'")
+    }
+    let opts = bloodspec.node.get(loaded.doc, node, "functionOptions")
+    let pattern = parse_pattern_opts(loaded, offsets, function, opts)?
+    let casing = parse_casing_opts(loaded, offsets, function, opts)?
+    let enumeration = parse_enum_opts(loaded, offsets, function, opts)?
+    let length = parse_length_opts(loaded, offsets, function, opts)?
+    let schema = parse_schema_opts(loaded, offsets, function, opts)?
+    let keyed_by = parse_keyed_by(loaded, offsets, function, opts)?
+    let xor_props = parse_xor_opts(loaded, offsets, function, opts)?
+    Check { field, function, pattern, casing, enumeration, length, schema, keyed_by, xor_props }
+}
+
+priv fn parse_pattern_opts(loaded: bloodspec.load.LoadedDoc, offsets: Vec<u64>, function: str, opts: Option<yaml.NodeId>) -> bloodspec.functions.PatternOpts fails { RulesetError } {
+    let empty = bloodspec.functions.PatternOpts { match_pat: .None, not_match: .None }
+    if function != "pattern" {
+        empty
+    } else if opts is .None {
+        fail at_node(loaded, offsets, loaded.doc.root_id() ?? yaml.NodeId { idx: 0 }, "ruleset", "pattern requires functionOptions.match or functionOptions.notMatch")
+    } else if opts is .Some(o) {
+        require_map(loaded, offsets, o, "pattern functionOptions")?
+        let match_pat = string_field(loaded.doc, o, "match")
+        let not_match = string_field(loaded.doc, o, "notMatch")
+        if match_pat is .None && not_match is .None {
+            fail at_node(loaded, offsets, o, "ruleset", "pattern requires match or notMatch")
+        }
+        if match_pat is .Some(p) {
+            if !bloodspec.functions.pattern_compiles(p) {
+                let span = bloodspec.node.get(loaded.doc, o, "match") ?? o
+                fail at_node(loaded, offsets, span, "invalid_regex", "malformed regex '$p'")
+            }
+        }
+        if not_match is .Some(p) {
+            if !bloodspec.functions.pattern_compiles(p) {
+                let span = bloodspec.node.get(loaded.doc, o, "notMatch") ?? o
+                fail at_node(loaded, offsets, span, "invalid_regex", "malformed regex '$p'")
+            }
+        }
+        bloodspec.functions.PatternOpts { match_pat, not_match }
+    } else {
+        empty
+    }
+}
+
+priv fn parse_casing_opts(loaded: bloodspec.load.LoadedDoc, offsets: Vec<u64>, function: str, opts: Option<yaml.NodeId>) -> bloodspec.functions.CasingOpts fails { RulesetError } {
+    let empty = bloodspec.functions.CasingOpts { kind: "", disallow_digits: false, separator: .None, allow_leading: false }
+    if function != "casing" {
+        empty
+    } else if opts is .Some(o) {
+        require_map(loaded, offsets, o, "casing functionOptions")?
+        let kind = string_field(loaded.doc, o, "type") ?? ""
+        if kind != "flat" && kind != "camel" && kind != "pascal" && kind != "kebab" && kind != "cobol" && kind != "snake" && kind != "macro" {
+            let span = bloodspec.node.get(loaded.doc, o, "type") ?? o
+            fail at_node(loaded, offsets, span, "ruleset", "casing type must be flat, camel, pascal, kebab, cobol, snake, or macro")
+        }
+        let disallow_digits: bool = if bloodspec.node.get(loaded.doc, o, "disallowDigits") is .Some(d) {
+            bloodspec.node.as_bool(loaded.doc, d) ?? false
+        } else {
+            false
+        }
+        let separator: Option<str> = .None
+        let allow_leading: bool = false
+        if bloodspec.node.get(loaded.doc, o, "separator") is .Some(sep) {
+            require_map(loaded, offsets, sep, "casing separator")?
+            separator = string_field(loaded.doc, sep, "char")
+            if separator is .None {
+                fail at_node(loaded, offsets, sep, "ruleset", "casing separator.char is required")
+            }
+            if bloodspec.node.get(loaded.doc, sep, "allowLeading") is .Some(a) {
+                allow_leading = bloodspec.node.as_bool(loaded.doc, a) ?? false
+            }
+        }
+        bloodspec.functions.CasingOpts { kind, disallow_digits, separator, allow_leading }
+    } else {
+        fail at_node(loaded, offsets, loaded.doc.root_id() ?? yaml.NodeId { idx: 0 }, "ruleset", "casing requires functionOptions.type")
+    }
+}
+
+priv fn parse_enum_opts(loaded: bloodspec.load.LoadedDoc, offsets: Vec<u64>, function: str, opts: Option<yaml.NodeId>) -> Vec<bloodspec.functions.EnumVal> fails { RulesetError } {
+    let empty: Vec<bloodspec.functions.EnumVal> = []
+    if function != "enumeration" {
+        empty
+    } else if opts is .Some(o) {
+        require_map(loaded, offsets, o, "enumeration functionOptions")?
+        if bloodspec.node.get(loaded.doc, o, "values") is .None {
+            fail at_node(loaded, offsets, o, "ruleset", "enumeration requires functionOptions.values")
+        }
+        let vnode = bloodspec.node.get(loaded.doc, o, "values") ?? o
+        if !bloodspec.node.is_seq(loaded.doc, vnode) {
+            fail at_node(loaded, offsets, vnode, "ruleset", "enumeration values must be a sequence")
+        }
+        let out: Vec<bloodspec.functions.EnumVal> = []
+        for it in bloodspec.node.seq_items(loaded.doc, vnode) {
+            out.push(enum_val(loaded.doc, it))
+        }
+        out
+    } else {
+        fail at_node(loaded, offsets, loaded.doc.root_id() ?? yaml.NodeId { idx: 0 }, "ruleset", "enumeration requires functionOptions.values")
+    }
+}
+
+priv fn parse_length_opts(loaded: bloodspec.load.LoadedDoc, offsets: Vec<u64>, function: str, opts: Option<yaml.NodeId>) -> bloodspec.functions.LengthOpts fails { RulesetError } {
+    let empty = bloodspec.functions.LengthOpts { min: .None, max: .None }
+    if function != "length" {
+        empty
+    } else if opts is .Some(o) {
+        require_map(loaded, offsets, o, "length functionOptions")?
+        let min = number_field(loaded.doc, o, "min")
+        let max = number_field(loaded.doc, o, "max")
+        if min is .None && max is .None {
+            fail at_node(loaded, offsets, o, "ruleset", "length requires min or max")
+        }
+        bloodspec.functions.LengthOpts { min, max }
+    } else {
+        fail at_node(loaded, offsets, loaded.doc.root_id() ?? yaml.NodeId { idx: 0 }, "ruleset", "length requires functionOptions.min or max")
+    }
+}
+
+priv fn parse_schema_opts(loaded: bloodspec.load.LoadedDoc, offsets: Vec<u64>, function: str, opts: Option<yaml.NodeId>) -> Option<bloodspec.functions.SchemaOpts> fails { RulesetError } {
+    if function != "schema" {
+        .None
+    } else if opts is .Some(o) {
+        require_map(loaded, offsets, o, "schema functionOptions")?
+        if bloodspec.node.get(loaded.doc, o, "schema") is .None {
+            fail at_node(loaded, offsets, o, "ruleset", "schema requires functionOptions.schema")
+        }
+        let schema = bloodspec.node.get(loaded.doc, o, "schema") ?? o
+        let dialect_name = string_field(loaded.doc, o, "dialect") ?? "auto"
+        let dialect = dialect_of(loaded.doc, schema, dialect_name)
+        .Some(bloodspec.functions.SchemaOpts { schema_doc: 0, schema, dialect })
+    } else {
+        fail at_node(loaded, offsets, loaded.doc.root_id() ?? yaml.NodeId { idx: 0 }, "ruleset", "schema requires functionOptions.schema")
+    }
+}
+
+priv fn parse_keyed_by(loaded: bloodspec.load.LoadedDoc, offsets: Vec<u64>, function: str, opts: Option<yaml.NodeId>) -> Option<str> fails { RulesetError } {
+    if function != "alphabetical" {
+        .None
+    } else if opts is .Some(o) {
+        require_map(loaded, offsets, o, "alphabetical functionOptions")?
+        string_field(loaded.doc, o, "keyedBy")
+    } else {
+        .None
+    }
+}
+
+priv fn parse_xor_opts(loaded: bloodspec.load.LoadedDoc, offsets: Vec<u64>, function: str, opts: Option<yaml.NodeId>) -> Vec<str> fails { RulesetError } {
+    let empty: Vec<str> = []
+    if function != "xor" {
+        empty
+    } else if opts is .Some(o) {
+        require_map(loaded, offsets, o, "xor functionOptions")?
+        if bloodspec.node.get(loaded.doc, o, "properties") is .None {
+            fail at_node(loaded, offsets, o, "ruleset", "xor requires functionOptions.properties")
+        }
+        let pnode = bloodspec.node.get(loaded.doc, o, "properties") ?? o
+        if !bloodspec.node.is_seq(loaded.doc, pnode) {
+            fail at_node(loaded, offsets, pnode, "ruleset", "xor properties must be a sequence")
+        }
+        let out: Vec<str> = []
+        for it in bloodspec.node.seq_items(loaded.doc, pnode) {
+            if bloodspec.node.as_str(loaded.doc, it) is .Some(s) {
+                out.push(s)
+            } else {
+                fail at_node(loaded, offsets, it, "ruleset", "xor properties must be strings")
+            }
+        }
+        if out.len() < 2 {
+            fail at_node(loaded, offsets, pnode, "ruleset", "xor properties must contain at least two names")
+        }
+        out
+    } else {
+        fail at_node(loaded, offsets, loaded.doc.root_id() ?? yaml.NodeId { idx: 0 }, "ruleset", "xor requires functionOptions.properties")
+    }
+}
+
+priv fn parse_severity(loaded: bloodspec.load.LoadedDoc, offsets: Vec<u64>, rule: yaml.NodeId) -> Severity fails { RulesetError } {
+    if bloodspec.node.get(loaded.doc, rule, "severity") is .None {
+        .Warn
+    } else {
+        let node = bloodspec.node.get(loaded.doc, rule, "severity") ?? rule
+        if bloodspec.node.as_str(loaded.doc, node) is .Some(s) {
+            if s == "error" {
+                .Error
+            } else if s == "warn" {
+                .Warn
+            } else if s == "info" {
+                .Info
+            } else if s == "hint" {
+                .Hint
+            } else if s == "off" {
+                .Off
+            } else if bloodspec.node.as_number(loaded.doc, node) is .Some(n) {
+                numeric_severity(loaded, offsets, node, n)?
+            } else {
+                fail at_node(loaded, offsets, node, "invalid_severity", "invalid severity '$s'")
+            }
+        } else if bloodspec.node.as_number(loaded.doc, node) is .Some(n) {
+            numeric_severity(loaded, offsets, node, n)?
+        } else {
+            fail at_node(loaded, offsets, node, "invalid_severity", "severity must be a name or Spectral number")
+        }
+    }
+}
+
+priv fn numeric_severity(loaded: bloodspec.load.LoadedDoc, offsets: Vec<u64>, node: yaml.NodeId, n: f64) -> Severity fails { RulesetError } {
+    if n == 0.0 {
+        .Error
+    } else if n == 1.0 {
+        .Warn
+    } else if n == 2.0 {
+        .Info
+    } else if n == 3.0 {
+        .Hint
+    } else if n == -1.0 {
+        .Off
+    } else {
+        fail at_node(loaded, offsets, node, "invalid_severity", "invalid numeric severity")
+    }
+}
+
+priv fn dialect_of(doc: yaml.Doc, schema: yaml.NodeId, name: str) -> bloodspec.schema.Dialect {
+    if name == "draft4" {
+        .Draft04
+    } else if name == "draft6" || name == "draft7" {
+        .Draft07
+    } else if name == "draft2019-09" || name == "draft2020-12" {
+        .Draft202012
+    } else if bloodspec.node.get(doc, schema, "$$schema") is .Some(s) {
+        bloodspec.schema.dialect_from_schema_uri(bloodspec.node.as_str(doc, s) ?? "")
+    } else {
+        .Draft202012
+    }
+}
+
+priv fn enum_val(doc: yaml.Doc, id: yaml.NodeId) -> bloodspec.functions.EnumVal {
+    let t = bloodspec.node.json_type(doc, id)
+    if t == "string" {
+        .Str { s: bloodspec.node.as_str(doc, id) ?? "" }
+    } else if t == "integer" || t == "number" {
+        .Num { n: bloodspec.node.as_number(doc, id) ?? 0.0 }
+    } else if t == "boolean" {
+        .Bool { b: bloodspec.node.as_bool(doc, id) ?? false }
+    } else {
+        .Null
+    }
+}
+
+priv fn require_map(loaded: bloodspec.load.LoadedDoc, offsets: Vec<u64>, node: yaml.NodeId, what: str) -> () fails { RulesetError } {
+    if !bloodspec.node.is_map(loaded.doc, node) {
+        fail at_node(loaded, offsets, node, "ruleset", "$what must be a mapping")
+    }
+}
+
+priv fn string_field(doc: yaml.Doc, node: yaml.NodeId, key: str) -> Option<str> {
+    if bloodspec.node.get(doc, node, key) is .Some(v) {
+        bloodspec.node.as_str(doc, v)
+    } else {
+        .None
+    }
+}
+
+priv fn number_field(doc: yaml.Doc, node: yaml.NodeId, key: str) -> Option<f64> {
+    if bloodspec.node.get(doc, node, key) is .Some(v) {
+        bloodspec.node.as_number(doc, v)
+    } else {
+        .None
+    }
+}
+
+priv fn at_node(loaded: bloodspec.load.LoadedDoc, offsets: Vec<u64>, node: yaml.NodeId, code: str, message: str) -> RulesetError {
+    let loc = bloodspec.node.loc_of(loaded, offsets, node)
+    RulesetError {
+        path: loaded.path.clone(),
+        line: loc.line,
+        col: loc.col,
+        code: code.clone(),
+        message: message.clone(),
+    }
+}
+
+priv fn load_fail(path: str, line: u64, col: u64, code: str, message: str) -> RulesetError {
+    RulesetError { path: path.clone(), line, col, code: code.clone(), message: message.clone() }
+}

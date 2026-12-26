@@ -1,0 +1,128 @@
+namespace bloodspec.functions
+
+priv fn load_src(src: str) -> bloodspec.load.LoadedDoc fails { bloodspec.load.LoadError } {
+    bloodspec.load.load_bytes_with("t.yaml", src, bloodspec.load.default_options())?
+}
+
+priv fn root_of(loaded: bloodspec.load.LoadedDoc) -> yaml.NodeId {
+    loaded.doc.root_id() ?? yaml.NodeId { idx: 0 }
+}
+
+priv fn field(loaded: bloodspec.load.LoadedDoc, name: str) -> Option<yaml.NodeId> {
+    bloodspec.node.get(loaded.doc, root_of(loaded), name)
+}
+
+test "truthy and falsy pass and fail" {
+    let loaded = load_src("ok: yes\nempty: \"\"\nnil: null\nzero: 0\nflag: false\n")?
+    assert truthy(loaded.doc, field(loaded, "ok")).errors.is_empty()
+    assert !truthy(loaded.doc, field(loaded, "empty")).errors.is_empty()
+    assert !truthy(loaded.doc, field(loaded, "nil")).errors.is_empty()
+    assert !truthy(loaded.doc, field(loaded, "zero")).errors.is_empty()
+    assert !truthy(loaded.doc, .None).errors.is_empty()
+    assert falsy(loaded.doc, field(loaded, "flag")).errors.is_empty()
+    assert falsy(loaded.doc, .None).errors.is_empty()
+    assert !falsy(loaded.doc, field(loaded, "ok")).errors.is_empty()
+}
+
+test "defined and undefined pass and fail" {
+    let loaded = load_src("a: 1\n")?
+    assert defined(field(loaded, "a")).errors.is_empty()
+    assert !defined(field(loaded, "b")).errors.is_empty()
+    assert undefined(field(loaded, "b")).errors.is_empty()
+    assert !undefined(field(loaded, "a")).errors.is_empty()
+}
+
+test "pattern match and notMatch" {
+    let loaded = load_src("ok: abc\nbad: X-Foo\n")?
+    let opts = PatternOpts { match_pat: .Some("^[a-z]+$"), not_match: .None }
+    assert pattern(loaded.doc, field(loaded, "ok"), opts).errors.is_empty()
+    let opts2 = PatternOpts { match_pat: .Some("^[a-z]+$"), not_match: .None }
+    assert !pattern(loaded.doc, field(loaded, "bad"), opts2).errors.is_empty()
+    let opts3 = PatternOpts { match_pat: .None, not_match: .Some("/^x-/i") }
+    assert !pattern(loaded.doc, field(loaded, "bad"), opts3).errors.is_empty()
+    let opts4 = PatternOpts { match_pat: .None, not_match: .Some("/^x-/i") }
+    assert pattern(loaded.doc, field(loaded, "ok"), opts4).errors.is_empty()
+}
+
+test "casing types pass and fail" {
+    let loaded = load_src("flat: verylongname\ncamel: veryLongName\npascal: VeryLongName\nkebab: very-long-name\ncobol: VERY-LONG-NAME\nsnake: very_long_name\nmacro: VERY_LONG_NAME\nbad: VeryLongName\n")?
+    assert casing(loaded.doc, field(loaded, "flat"), CasingOpts { kind: "flat", disallow_digits: false, separator: .None, allow_leading: false }).errors.is_empty()
+    assert casing(loaded.doc, field(loaded, "camel"), CasingOpts { kind: "camel", disallow_digits: false, separator: .None, allow_leading: false }).errors.is_empty()
+    assert casing(loaded.doc, field(loaded, "pascal"), CasingOpts { kind: "pascal", disallow_digits: false, separator: .None, allow_leading: false }).errors.is_empty()
+    assert casing(loaded.doc, field(loaded, "kebab"), CasingOpts { kind: "kebab", disallow_digits: false, separator: .None, allow_leading: false }).errors.is_empty()
+    assert casing(loaded.doc, field(loaded, "cobol"), CasingOpts { kind: "cobol", disallow_digits: false, separator: .None, allow_leading: false }).errors.is_empty()
+    assert casing(loaded.doc, field(loaded, "snake"), CasingOpts { kind: "snake", disallow_digits: false, separator: .None, allow_leading: false }).errors.is_empty()
+    assert casing(loaded.doc, field(loaded, "macro"), CasingOpts { kind: "macro", disallow_digits: false, separator: .None, allow_leading: false }).errors.is_empty()
+    assert !casing(loaded.doc, field(loaded, "bad"), CasingOpts { kind: "camel", disallow_digits: false, separator: .None, allow_leading: false }).errors.is_empty()
+    let digits = load_src("v: camel2\n")?
+    assert !casing(digits.doc, field(digits, "v"), CasingOpts { kind: "camel", disallow_digits: true, separator: .None, allow_leading: false }).errors.is_empty()
+    let hdr = load_src("v: X-YourMighty-Header\n")?
+    assert casing(hdr.doc, field(hdr, "v"), CasingOpts { kind: "pascal", disallow_digits: false, separator: .Some("-"), allow_leading: false }).errors.is_empty()
+}
+
+test "casing rejects Spectral-invalid camel pascal and leading digits" {
+    let loaded = load_src("fooBAR: fooBAR\nparseURL: parseURL\nHTTPServer: HTTPServer\none: 1-foo\ncamel: veryLongName\npascal: VeryLongName\nkebab: very-long-name\nsnake: very_long_name\ncobol: VERY-LONG-NAME\nmacro: VERY_LONG_NAME\n")?
+    assert !casing(loaded.doc, field(loaded, "fooBAR"), CasingOpts { kind: "camel", disallow_digits: false, separator: .None, allow_leading: false }).errors.is_empty()
+    assert !casing(loaded.doc, field(loaded, "parseURL"), CasingOpts { kind: "camel", disallow_digits: false, separator: .None, allow_leading: false }).errors.is_empty()
+    assert !casing(loaded.doc, field(loaded, "HTTPServer"), CasingOpts { kind: "pascal", disallow_digits: false, separator: .None, allow_leading: false }).errors.is_empty()
+    assert !casing(loaded.doc, field(loaded, "one"), CasingOpts { kind: "kebab", disallow_digits: false, separator: .None, allow_leading: false }).errors.is_empty()
+    assert casing(loaded.doc, field(loaded, "camel"), CasingOpts { kind: "camel", disallow_digits: false, separator: .None, allow_leading: false }).errors.is_empty()
+    assert casing(loaded.doc, field(loaded, "pascal"), CasingOpts { kind: "pascal", disallow_digits: false, separator: .None, allow_leading: false }).errors.is_empty()
+    assert casing(loaded.doc, field(loaded, "kebab"), CasingOpts { kind: "kebab", disallow_digits: false, separator: .None, allow_leading: false }).errors.is_empty()
+    assert casing(loaded.doc, field(loaded, "snake"), CasingOpts { kind: "snake", disallow_digits: false, separator: .None, allow_leading: false }).errors.is_empty()
+    assert casing(loaded.doc, field(loaded, "cobol"), CasingOpts { kind: "cobol", disallow_digits: false, separator: .None, allow_leading: false }).errors.is_empty()
+    assert casing(loaded.doc, field(loaded, "macro"), CasingOpts { kind: "macro", disallow_digits: false, separator: .None, allow_leading: false }).errors.is_empty()
+}
+
+test "enumeration pass and fail" {
+    let loaded = load_src("ok: users\nbad: other\n")?
+    let vals: Vec<EnumVal> = [.Str { s: "users" }, .Str { s: "articles" }]
+    assert enumeration(loaded.doc, field(loaded, "ok"), vals).errors.is_empty()
+    assert !enumeration(loaded.doc, field(loaded, "bad"), vals).errors.is_empty()
+}
+
+test "length min max for string array and object" {
+    let loaded = load_src("s: abcd\nxs: [1, 2]\nm:\n  a: 1\n  b: 2\n  c: 3\n")?
+    assert length(loaded.doc, field(loaded, "s"), LengthOpts { min: .Some(2.0), max: .Some(4.0) }).errors.is_empty()
+    assert !length(loaded.doc, field(loaded, "s"), LengthOpts { min: .Some(5.0), max: .None }).errors.is_empty()
+    assert length(loaded.doc, field(loaded, "xs"), LengthOpts { min: .Some(2.0), max: .Some(2.0) }).errors.is_empty()
+    assert !length(loaded.doc, field(loaded, "m"), LengthOpts { min: .None, max: .Some(2.0) }).errors.is_empty()
+}
+
+test "schema function accepts and rejects instances" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let schema_doc = load_src("type: string\nminLength: 2\n")?
+        let inst = load_src("ok: ab\nbad: a\n")?
+        let r = bloodspec.ref.Resolver.new()?
+        let sidx = r.add_doc(schema_doc)
+        let iidx = r.add_doc(inst)
+        let sroot = r.docs[sidx].doc.root_id() ?? yaml.NodeId { idx: 0 }
+        let opts = SchemaOpts { schema_doc: sidx, schema: sroot, dialect: .Draft202012 }
+        let ok = bloodspec.node.get(r.docs[iidx].doc, r.docs[iidx].doc.root_id() ?? yaml.NodeId { idx: 0 }, "ok")
+        let bad = bloodspec.node.get(r.docs[iidx].doc, r.docs[iidx].doc.root_id() ?? yaml.NodeId { idx: 0 }, "bad")
+        assert schema(mut r, iidx, ok, opts).errors.is_empty()
+        let opts2 = SchemaOpts { schema_doc: sidx, schema: sroot, dialect: .Draft202012 }
+        assert !schema(mut r, iidx, bad, opts2).errors.is_empty()
+    }
+}
+
+test "alphabetical strings objects and keys" {
+    let loaded = load_src("tags: [a, b, c]\nbad: [b, a]\nobjs:\n  - name: a\n  - name: b\nmap:\n  a: 1\n  b: 2\n")?
+    assert alphabetical(loaded.doc, field(loaded, "tags"), .None).errors.is_empty()
+    assert !alphabetical(loaded.doc, field(loaded, "bad"), .None).errors.is_empty()
+    assert alphabetical(loaded.doc, field(loaded, "objs"), .Some("name")).errors.is_empty()
+    assert alphabetical(loaded.doc, field(loaded, "map"), .None).errors.is_empty()
+}
+
+test "xor requires exactly one property" {
+    let loaded = load_src("ok:\n  value: 1\nboth:\n  value: 1\n  externalValue: x\nnone:\n  other: 1\n")?
+    let props: Vec<str> = ["value", "externalValue"]
+    assert xor(loaded.doc, field(loaded, "ok"), props).errors.is_empty()
+    assert !xor(loaded.doc, field(loaded, "both"), props).errors.is_empty()
+    assert !xor(loaded.doc, field(loaded, "none"), props).errors.is_empty()
+}
+
+test "pattern_compiles rejects malformed regex" {
+    assert pattern_compiles("^[a-z]+$")
+    assert !pattern_compiles("(")
+}

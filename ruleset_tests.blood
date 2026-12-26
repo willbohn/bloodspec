@@ -1,0 +1,176 @@
+namespace bloodspec.ruleset
+
+priv fn parse_src(src: str) -> Ruleset fails { bloodspec.load.LoadError, RulesetError } {
+    let loaded = bloodspec.load.load_bytes_with("rules.yaml", src, bloodspec.load.default_options())?
+    parse_loaded(move loaded)?
+}
+
+test "loads a minimal rule with defaults" {
+    let rs = parse_src("rules:\n  info-title:\n    given: $.info\n    then:\n      field: title\n      function: truthy\n")?
+    assert rs.rules.len() == 1
+    assert rs.rules[0].id == "info-title"
+    assert rs.rules[0].severity is .Warn
+    assert rs.rules[0].resolved
+}
+
+test "accepts numeric severities and off" {
+    let rs = parse_src("rules:\n  a:\n    severity: 0\n    given: $\n    then:\n      function: defined\n  b:\n    severity: -1\n    given: $\n    then:\n      function: defined\n  c:\n    severity: off\n    given: $\n    then:\n      function: defined\n")?
+    assert rs.rules[0].severity is .Error
+    assert rs.rules[1].severity is .Off
+    assert rs.rules[2].severity is .Off
+}
+
+test "given may be a sequence and resolved false" {
+    let rs = parse_src("rules:\n  multi:\n    resolved: false\n    given:\n      - $.info\n      - $.paths\n    then:\n      - function: defined\n      - field: title\n        function: truthy\n")?
+    assert rs.rules[0].given.len() == 2
+    assert !rs.rules[0].resolved
+    assert rs.rules[0].checks.len() == 2
+}
+
+test "invalid severity reports line and column" {
+    let failed: bool = false
+    try {
+        let loaded = bloodspec.load.load_bytes_with("rules.yaml", "rules:\n  a:\n    severity: loud\n    given: $\n    then:\n      function: defined\n", bloodspec.load.default_options())?
+        let _ = parse_loaded(move loaded)?
+    } catch {
+        RulesetError { line, col, code, .. } => {
+            failed = code == "invalid_severity" && line == 3 && col >= 1
+        },
+        bloodspec.load.LoadError.Io { .. } => {
+            failed = false
+        },
+        bloodspec.load.LoadError.Utf8 { .. } => {
+            failed = false
+        },
+        bloodspec.load.LoadError.Parse { .. } => {
+            failed = false
+        },
+        bloodspec.load.LoadError.AliasBudget { .. } => {
+            failed = false
+        },
+    }
+    assert failed
+}
+
+test "missing given or then is rejected" {
+    let missing_given: bool = false
+    try {
+        let _ = parse_src("rules:\n  a:\n    then:\n      function: defined\n")?
+    } catch {
+        RulesetError { message, .. } => {
+            missing_given = message.contains("given")
+        },
+        bloodspec.load.LoadError.Io { .. } => {
+            missing_given = false
+        },
+        bloodspec.load.LoadError.Utf8 { .. } => {
+            missing_given = false
+        },
+        bloodspec.load.LoadError.Parse { .. } => {
+            missing_given = false
+        },
+        bloodspec.load.LoadError.AliasBudget { .. } => {
+            missing_given = false
+        },
+    }
+    assert missing_given
+    let missing_then: bool = false
+    try {
+        let _ = parse_src("rules:\n  a:\n    given: $\n")?
+    } catch {
+        RulesetError { message, .. } => {
+            missing_then = message.contains("then")
+        },
+        bloodspec.load.LoadError.Io { .. } => {
+            missing_then = false
+        },
+        bloodspec.load.LoadError.Utf8 { .. } => {
+            missing_then = false
+        },
+        bloodspec.load.LoadError.Parse { .. } => {
+            missing_then = false
+        },
+        bloodspec.load.LoadError.AliasBudget { .. } => {
+            missing_then = false
+        },
+    }
+    assert missing_then
+}
+
+test "bad JSONPath is rejected" {
+    let failed: bool = false
+    try {
+        let _ = parse_src("rules:\n  a:\n    given: paths\n    then:\n      function: defined\n")?
+    } catch {
+        RulesetError { code, .. } => {
+            failed = code == "jsonpath"
+        },
+        bloodspec.load.LoadError.Io { .. } => {
+            failed = false
+        },
+        bloodspec.load.LoadError.Utf8 { .. } => {
+            failed = false
+        },
+        bloodspec.load.LoadError.Parse { .. } => {
+            failed = false
+        },
+        bloodspec.load.LoadError.AliasBudget { .. } => {
+            failed = false
+        },
+    }
+    assert failed
+}
+
+test "unknown function is rejected" {
+    let failed: bool = false
+    try {
+        let _ = parse_src("rules:\n  a:\n    given: $\n    then:\n      function: nope\n")?
+    } catch {
+        RulesetError { code, line, .. } => {
+            failed = code == "unknown_function" && line >= 1
+        },
+        bloodspec.load.LoadError.Io { .. } => {
+            failed = false
+        },
+        bloodspec.load.LoadError.Utf8 { .. } => {
+            failed = false
+        },
+        bloodspec.load.LoadError.Parse { .. } => {
+            failed = false
+        },
+        bloodspec.load.LoadError.AliasBudget { .. } => {
+            failed = false
+        },
+    }
+    assert failed
+}
+
+test "malformed regex is rejected" {
+    let failed: bool = false
+    try {
+        let _ = parse_src("rules:\n  a:\n    given: $\n    then:\n      function: pattern\n      functionOptions:\n        match: \"(\"\n")?
+    } catch {
+        RulesetError { code, .. } => {
+            failed = code == "invalid_regex"
+        },
+        bloodspec.load.LoadError.Io { .. } => {
+            failed = false
+        },
+        bloodspec.load.LoadError.Utf8 { .. } => {
+            failed = false
+        },
+        bloodspec.load.LoadError.Parse { .. } => {
+            failed = false
+        },
+        bloodspec.load.LoadError.AliasBudget { .. } => {
+            failed = false
+        },
+    }
+    assert failed
+}
+
+test "JSON ruleset loads" {
+    let rs = parse_src("{\"rules\":{\"r\":{\"given\":\"$$\",\"then\":{\"function\":\"defined\"}}}}")?
+    assert rs.rules.len() == 1
+    assert rs.rules[0].given[0].source == "$"
+}

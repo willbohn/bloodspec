@@ -3,9 +3,10 @@ namespace bloodspec
 test "parses lint paths and flags" {
     let cmd = cli.parse<Cli>(["lint", "--ruleset", "rules.yaml", "--format", "json", "a.yaml", "b.json"])?
     match cmd {
-        .Lint { ruleset, format, paths } => {
+        .Lint { ruleset, format, fail_severity, paths } => {
             assert (ruleset ?? "") == "rules.yaml"
             assert format == "json"
+            assert fail_severity == "error"
             assert paths.len() == 2
             assert paths[0] == "a.yaml"
             assert paths[1] == "b.json"
@@ -187,5 +188,181 @@ test "missing file exits 1" {
         assert run() == 1
         let out = std.sys.Stdio.Capture.stdout_text()?
         assert out.contains("nope.yaml:1:1:")
+    }
+}
+
+const VALID_OAS: str = "openapi: 3.0.3\ninfo:\n  title: t\n  version: 1.0.0\npaths: {}\n"
+
+const TITLE_RULE: str = "rules:\n  info-description:\n    message: \"{{property}} {{error}}\"\n    severity: error\n    given: $.info\n    then:\n      field: description\n      function: truthy\n"
+
+test "lint with custom ruleset reports rule id and span" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.write("ok.yaml", std.bytes.of_str(VALID_OAS))?
+        std.sys.Fs.write("rules.yaml", std.bytes.of_str(TITLE_RULE))?
+        std.sys.Env.Test.push_arg("lint")
+        std.sys.Env.Test.push_arg("--ruleset")
+        std.sys.Env.Test.push_arg("rules.yaml")
+        std.sys.Env.Test.push_arg("ok.yaml")
+        assert run() == 1
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("ok.yaml:")
+        assert out.contains("info-description")
+        assert out.contains("description")
+    }
+}
+
+test "warn rule does not fail default fail-severity" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.write("ok.yaml", std.bytes.of_str(VALID_OAS))?
+        std.sys.Fs.write("rules.yaml", std.bytes.of_str("rules:\n  info-description:\n    severity: warn\n    given: $.info\n    then:\n      field: description\n      function: truthy\n"))?
+        std.sys.Env.Test.push_arg("lint")
+        std.sys.Env.Test.push_arg("--ruleset")
+        std.sys.Env.Test.push_arg("rules.yaml")
+        std.sys.Env.Test.push_arg("ok.yaml")
+        assert run() == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("warn[info-description]")
+    }
+}
+
+test "fail-severity warn fails on warn findings" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.write("ok.yaml", std.bytes.of_str(VALID_OAS))?
+        std.sys.Fs.write("rules.yaml", std.bytes.of_str("rules:\n  info-description:\n    severity: warn\n    given: $.info\n    then:\n      field: description\n      function: truthy\n"))?
+        std.sys.Env.Test.push_arg("lint")
+        std.sys.Env.Test.push_arg("--ruleset")
+        std.sys.Env.Test.push_arg("rules.yaml")
+        std.sys.Env.Test.push_arg("--fail-severity")
+        std.sys.Env.Test.push_arg("warn")
+        std.sys.Env.Test.push_arg("ok.yaml")
+        assert run() == 1
+    }
+}
+
+test "json and sarif encode custom rule findings" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.write("ok.yaml", std.bytes.of_str(VALID_OAS))?
+        std.sys.Fs.write("rules.yaml", std.bytes.of_str(TITLE_RULE))?
+        std.sys.Env.Test.push_arg("lint")
+        std.sys.Env.Test.push_arg("--ruleset")
+        std.sys.Env.Test.push_arg("rules.yaml")
+        std.sys.Env.Test.push_arg("--format")
+        std.sys.Env.Test.push_arg("json")
+        std.sys.Env.Test.push_arg("ok.yaml")
+        assert run() == 1
+        let json = std.sys.Stdio.Capture.stdout_text()?
+        assert json.contains("\"code\":\"info-description\"")
+        assert json.contains("\"severity\":\"error\"")
+    }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.write("ok.yaml", std.bytes.of_str(VALID_OAS))?
+        std.sys.Fs.write("rules.yaml", std.bytes.of_str(TITLE_RULE))?
+        std.sys.Env.Test.push_arg("lint")
+        std.sys.Env.Test.push_arg("--ruleset")
+        std.sys.Env.Test.push_arg("rules.yaml")
+        std.sys.Env.Test.push_arg("--format")
+        std.sys.Env.Test.push_arg("sarif")
+        std.sys.Env.Test.push_arg("ok.yaml")
+        assert run() == 1
+        let sarif = std.sys.Stdio.Capture.stdout_text()?
+        assert sarif.contains("\"ruleId\":\"info-description\"")
+        assert sarif.contains("\"level\":\"error\"")
+    }
+}
+
+test "invalid ruleset exits 2 with file:line:col" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.write("ok.yaml", std.bytes.of_str(VALID_OAS))?
+        std.sys.Fs.write("rules.yaml", std.bytes.of_str("rules:\n  a:\n    severity: loud\n    given: $\n    then:\n      function: defined\n"))?
+        std.sys.Env.Test.push_arg("lint")
+        std.sys.Env.Test.push_arg("--ruleset")
+        std.sys.Env.Test.push_arg("rules.yaml")
+        std.sys.Env.Test.push_arg("ok.yaml")
+        assert run() == 2
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("rules.yaml:")
+        assert out.contains("invalid_severity")
+    }
+}
+
+test "unknown fail-severity exits 2" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.write("ok.yaml", std.bytes.of_str(VALID_OAS))?
+        std.sys.Env.Test.push_arg("lint")
+        std.sys.Env.Test.push_arg("--fail-severity")
+        std.sys.Env.Test.push_arg("fatal")
+        std.sys.Env.Test.push_arg("ok.yaml")
+        assert run() == 2
+    }
+}
+
+test "resolved true follows refs while resolved false does not" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.write("ok.yaml", std.bytes.of_str("openapi: 3.0.3\ninfo:\n  title: t\n  version: 1.0.0\npaths: {}\ncomponents:\n  schemas:\n    Pet:\n      type: object\nx-target:\n  $$ref: '#/components/schemas/Pet'\n"))?
+        std.sys.Fs.write("resolved.yaml", std.bytes.of_str("rules:\n  need-type:\n    severity: error\n    resolved: true\n    given: $.x-target\n    then:\n      field: type\n      function: truthy\n"))?
+        std.sys.Env.Test.push_arg("lint")
+        std.sys.Env.Test.push_arg("--ruleset")
+        std.sys.Env.Test.push_arg("resolved.yaml")
+        std.sys.Env.Test.push_arg("ok.yaml")
+        assert run() == 0
+    }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.write("ok.yaml", std.bytes.of_str("openapi: 3.0.3\ninfo:\n  title: t\n  version: 1.0.0\npaths: {}\ncomponents:\n  schemas:\n    Pet:\n      type: object\nx-target:\n  $$ref: '#/components/schemas/Pet'\n"))?
+        std.sys.Fs.write("raw.yaml", std.bytes.of_str("rules:\n  need-type:\n    severity: error\n    resolved: false\n    given: $.x-target\n    then:\n      field: type\n      function: truthy\n"))?
+        std.sys.Env.Test.push_arg("lint")
+        std.sys.Env.Test.push_arg("--ruleset")
+        std.sys.Env.Test.push_arg("raw.yaml")
+        std.sys.Env.Test.push_arg("ok.yaml")
+        assert run() == 1
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("need-type")
+    }
+}
+
+test "at-key on a mapping checks each mapping key" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.write("ok.yaml", std.bytes.of_str("openapi: 3.0.3\ninfo:\n  title: t\n  version: 1.0.0\npaths:\n  /health:\n    get:\n      responses:\n        \"200\":\n          description: ok\n"))?
+        std.sys.Fs.write("rules.yaml", std.bytes.of_str("rules:\n  path-keys:\n    severity: error\n    given: $.paths\n    then:\n      field: \"@key\"\n      function: pattern\n      functionOptions:\n        match: \"^/\"\n"))?
+        std.sys.Env.Test.push_arg("lint")
+        std.sys.Env.Test.push_arg("--ruleset")
+        std.sys.Env.Test.push_arg("rules.yaml")
+        std.sys.Env.Test.push_arg("ok.yaml")
+        assert run() == 0
+    }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.write("bad.yaml", std.bytes.of_str("openapi: 3.0.3\ninfo:\n  title: t\n  version: 1.0.0\npaths:\n  health:\n    get:\n      responses:\n        \"200\":\n          description: ok\n"))?
+        std.sys.Fs.write("rules.yaml", std.bytes.of_str("rules:\n  path-keys:\n    severity: error\n    given: $.paths\n    then:\n      field: \"@key\"\n      function: pattern\n      functionOptions:\n        match: \"^/\"\n"))?
+        std.sys.Env.Test.push_arg("lint")
+        std.sys.Env.Test.push_arg("--ruleset")
+        std.sys.Env.Test.push_arg("rules.yaml")
+        std.sys.Env.Test.push_arg("bad.yaml")
+        assert run() == 1
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("path-keys")
+    }
+}
+
+test "resolved then field follows a ref target" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.write("ok.yaml", std.bytes.of_str("openapi: 3.0.3\ninfo:\n  title: t\n  version: 1.0.0\npaths: {}\ncomponents:\n  schemas:\n    Pet:\n      type: object\nx-pet:\n  $$ref: '#/components/schemas/Pet'\n"))?
+        std.sys.Fs.write("rules.yaml", std.bytes.of_str("rules:\n  pet-type:\n    severity: error\n    resolved: true\n    given: $\n    then:\n      field: x-pet\n      function: schema\n      functionOptions:\n        schema:\n          type: object\n          required: [type]\n"))?
+        std.sys.Env.Test.push_arg("lint")
+        std.sys.Env.Test.push_arg("--ruleset")
+        std.sys.Env.Test.push_arg("rules.yaml")
+        std.sys.Env.Test.push_arg("ok.yaml")
+        assert run() == 0
+    }
+}
+
+test "off rule emits nothing" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.write("ok.yaml", std.bytes.of_str(VALID_OAS))?
+        std.sys.Fs.write("rules.yaml", std.bytes.of_str("rules:\n  info-description:\n    severity: off\n    given: $.info\n    then:\n      field: description\n      function: truthy\n"))?
+        std.sys.Env.Test.push_arg("lint")
+        std.sys.Env.Test.push_arg("--ruleset")
+        std.sys.Env.Test.push_arg("rules.yaml")
+        std.sys.Env.Test.push_arg("ok.yaml")
+        assert run() == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
     }
 }

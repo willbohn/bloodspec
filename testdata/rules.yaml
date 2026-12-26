@@ -1,0 +1,17 @@
+rules:
+  info-description:
+    description: Info must have a description.
+    message: "{{property}} {{error}}"
+    severity: error
+    given: $.info
+    then:
+      field: description
+      function: truthy
+  path-keys:
+    description: Path keys should start with /.
+    severity: warn
+    given: $.paths.*~
+    then:
+      function: pattern
+      functionOptions:
+        match: "^/"

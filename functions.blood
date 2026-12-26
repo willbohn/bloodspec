@@ -1,0 +1,618 @@
+/// Core Spectral `then` functions over YAML/JSON nodes.
+namespace bloodspec.functions
+
+/// Result of applying one rule function. Empty `errors` means the check passed.
+pub struct Outcome {
+    pub errors: Vec<str>
+}
+
+/// Options for `pattern`.
+pub struct PatternOpts {
+    pub match_pat: Option<str>
+    pub not_match: Option<str>
+}
+
+/// Options for `casing`.
+pub struct CasingOpts {
+    pub kind: str
+    pub disallow_digits: bool
+    pub separator: Option<str>
+    pub allow_leading: bool
+}
+
+/// One enumeration member.
+pub enum EnumVal {
+    Str { s: str }
+    Num { n: f64 }
+    Bool { b: bool }
+    Null
+}
+
+/// Options for `length`.
+@derive(Copy) pub struct LengthOpts {
+    pub min: Option<f64>
+    pub max: Option<f64>
+}
+
+/// Options for `schema`.
+@derive(Copy) pub struct SchemaOpts {
+    pub schema_doc: u64
+    pub schema: yaml.NodeId
+    pub dialect: bloodspec.schema.Dialect
+}
+
+/// `true` when `name` is one of the eleven built-in functions.
+pub fn is_known(name: str) -> bool {
+    name == "truthy" || name == "falsy" || name == "defined" || name == "undefined" || name == "pattern" || name == "casing" || name == "enumeration" || name == "length" || name == "schema" || name == "alphabetical" || name == "xor"
+}
+
+/// Applies `truthy`. Missing, false, empty string, zero, and null fail.
+pub fn truthy(doc: yaml.Doc, node: Option<yaml.NodeId>) -> Outcome {
+    if node is .Some(id) {
+        if is_truthy(doc, id) {
+            pass()
+        } else {
+            fail_msg("must be truthy")
+        }
+    } else {
+        fail_msg("must be truthy")
+    }
+}
+
+/// Applies `falsy`. Present truthy values fail.
+pub fn falsy(doc: yaml.Doc, node: Option<yaml.NodeId>) -> Outcome {
+    if node is .Some(id) {
+        if is_truthy(doc, id) {
+            fail_msg("must be falsy")
+        } else {
+            pass()
+        }
+    } else {
+        pass()
+    }
+}
+
+/// Applies `defined`.
+pub fn defined(node: Option<yaml.NodeId>) -> Outcome {
+    if node is .Some(_) {
+        pass()
+    } else {
+        fail_msg("must be defined")
+    }
+}
+
+/// Applies `undefined`.
+pub fn undefined(node: Option<yaml.NodeId>) -> Outcome {
+    if node is .Some(_) {
+        fail_msg("must be undefined")
+    } else {
+        pass()
+    }
+}
+
+/// Applies `pattern` to a string value.
+pub fn pattern(doc: yaml.Doc, node: Option<yaml.NodeId>, opts: PatternOpts) -> Outcome {
+    if node is .None {
+        pass()
+    } else if node is .Some(id) {
+        if bloodspec.node.json_type(doc, id) != "string" {
+            fail_msg("must be a string")
+        } else {
+            let text = bloodspec.node.as_str(doc, id) ?? ""
+            let errors: Vec<str> = []
+            if opts.match_pat is .Some(pat) {
+                if !regex_test(pat, text) {
+                    errors.push("must match the pattern $pat")
+                }
+            }
+            if opts.not_match is .Some(pat) {
+                if regex_test(pat, text) {
+                    errors.push("must not match the pattern $pat")
+                }
+            }
+            Outcome { errors }
+        }
+    } else {
+        pass()
+    }
+}
+
+/// Applies `casing` to a string value.
+pub fn casing(doc: yaml.Doc, node: Option<yaml.NodeId>, opts: CasingOpts) -> Outcome {
+    if node is .None {
+        pass()
+    } else if node is .Some(id) {
+        if bloodspec.node.json_type(doc, id) != "string" {
+            fail_msg("must be a string")
+        } else {
+            let text = bloodspec.node.as_str(doc, id) ?? ""
+            if text.is_empty() {
+                fail_msg("must be ${opts.kind} case")
+            } else if casing_ok(text, opts) {
+                pass()
+            } else {
+                fail_msg("must be ${opts.kind} case")
+            }
+        }
+    } else {
+        pass()
+    }
+}
+
+/// Applies `enumeration`.
+pub fn enumeration(doc: yaml.Doc, node: Option<yaml.NodeId>, values: Vec<EnumVal>) -> Outcome {
+    if node is .None {
+        pass()
+    } else if node is .Some(id) {
+        let found: bool = false
+        for v in values {
+            if enum_eq(doc, id, v) {
+                found = true
+            }
+        }
+        if found {
+            pass()
+        } else {
+            fail_msg("must be one of the allowed values")
+        }
+    } else {
+        pass()
+    }
+}
+
+/// Applies `length` to a string, array, mapping, or number.
+pub fn length(doc: yaml.Doc, node: Option<yaml.NodeId>, opts: LengthOpts) -> Outcome {
+    if node is .None {
+        pass()
+    } else if node is .Some(id) {
+        if length_of(doc, id) is .Some(n) {
+            if opts.min is .Some(lo) {
+                if n < lo {
+                    return fail_msg("length must be at least the configured minimum")
+                }
+            }
+            if opts.max is .Some(hi) {
+                if n > hi {
+                    return fail_msg("length must be at most the configured maximum")
+                }
+            }
+            pass()
+        } else {
+            fail_msg("length applies to strings, arrays, objects, and numbers")
+        }
+    } else {
+        pass()
+    }
+}
+
+/// Applies `schema` by validating the target as a JSON Schema instance.
+pub fn schema(mut resolver: bloodspec.ref.Resolver, inst_doc: u64, node: Option<yaml.NodeId>, opts: SchemaOpts) -> Outcome needs { std.sys.Fs } {
+    if node is .None {
+        pass()
+    } else if node is .Some(id) {
+        let diags: Vec<bloodspec.diag.Diagnostic> = []
+        bloodspec.schema.validate_instance(mut resolver, opts.schema_doc, opts.schema, inst_doc, id, opts.dialect, mut diags)
+        if diags.is_empty() {
+            pass()
+        } else {
+            fail_msg(diags[0].message.clone())
+        }
+    } else {
+        pass()
+    }
+}
+
+/// Applies `alphabetical` to string arrays, object arrays, or mapping keys.
+pub fn alphabetical(doc: yaml.Doc, node: Option<yaml.NodeId>, keyed_by: Option<str>) -> Outcome {
+    if node is .None {
+        pass()
+    } else if node is .Some(id) {
+        if bloodspec.node.is_seq(doc, id) {
+            let items = bloodspec.node.seq_items(doc, id)
+            if keyed_by is .Some(key) {
+                alpha_objects(doc, items, key)
+            } else {
+                alpha_strings(doc, items)
+            }
+        } else if bloodspec.node.is_map(doc, id) {
+            let keys = bloodspec.node.map_keys(doc, id)
+            let names: Vec<str> = []
+            for k in keys {
+                names.push(bloodspec.node.as_str(doc, k) ?? "")
+            }
+            alpha_names(names)
+        } else {
+            fail_msg("alphabetical applies to arrays and objects")
+        }
+    } else {
+        pass()
+    }
+}
+
+/// Applies `xor`: exactly one of `properties` must be defined on a mapping.
+pub fn xor(doc: yaml.Doc, node: Option<yaml.NodeId>, properties: Vec<str>) -> Outcome {
+    if node is .None {
+        pass()
+    } else if node is .Some(id) {
+        if !bloodspec.node.is_map(doc, id) {
+            fail_msg("xor applies to objects")
+        } else {
+            let n: u64 = 0
+            for p in properties {
+                if bloodspec.node.get(doc, id, p) is .Some(_) {
+                    n += 1
+                }
+            }
+            if n == 1 {
+                pass()
+            } else {
+                fail_msg("exactly one of the listed properties must be defined")
+            }
+        }
+    } else {
+        pass()
+    }
+}
+
+/// Compiles a Spectral pattern, including `/pattern/flags` form. Returns false when invalid.
+pub fn pattern_compiles(raw: str) -> bool {
+    let (pat, _) = split_pattern(raw)
+    try {
+        let _ = regex.Matcher.compile(pat, regex.CompileOptions { budget: .Runtime })?
+        true
+    } catch {
+        regex.Refused { .. } => false,
+    }
+}
+
+/// Human-readable rendering of a node for `{{value}}`.
+pub fn print_value(doc: yaml.Doc, node: Option<yaml.NodeId>) -> str {
+    if node is .None {
+        ""
+    } else if node is .Some(id) {
+        let t = bloodspec.node.json_type(doc, id)
+        if t == "string" {
+            bloodspec.node.as_str(doc, id) ?? ""
+        } else if t == "boolean" {
+            if bloodspec.node.as_bool(doc, id) ?? false { "true" } else { "false" }
+        } else if t == "null" {
+            "null"
+        } else if t == "integer" || t == "number" {
+            let out: str = ""
+            if bloodspec.node.as_number(doc, id) is .Some(n) {
+                if bloodspec.node.is_integer(doc, id) {
+                    std.text.push_i64(mut out, n.to_i64())
+                } else {
+                    bloodspec.node.as_str(doc, id) ?? ""
+                }
+            }
+            out
+        } else if t == "array" {
+            "array"
+        } else {
+            "object"
+        }
+    } else {
+        ""
+    }
+}
+
+priv fn pass() -> Outcome {
+    Outcome { errors: [] }
+}
+
+priv fn fail_msg(msg: str) -> Outcome {
+    Outcome { errors: [msg.clone()] }
+}
+
+priv fn is_truthy(doc: yaml.Doc, id: yaml.NodeId) -> bool {
+    let t = bloodspec.node.json_type(doc, id)
+    if t == "null" {
+        false
+    } else if t == "boolean" {
+        bloodspec.node.as_bool(doc, id) ?? false
+    } else if t == "string" {
+        !(bloodspec.node.as_str(doc, id) ?? "").is_empty()
+    } else if t == "integer" || t == "number" {
+        (bloodspec.node.as_number(doc, id) ?? 0.0) != 0.0
+    } else {
+        true
+    }
+}
+
+priv fn regex_test(raw: str, text: str) -> bool {
+    let (pat, _) = split_pattern(raw)
+    try {
+        let m = regex.Matcher.compile(pat, regex.CompileOptions { budget: .Runtime })?
+        m.captures(text) is .Some(_)
+    } catch {
+        regex.Refused { .. } => false,
+    }
+}
+
+priv fn split_pattern(raw: str) -> (str, str) {
+    if raw.starts_with("/") {
+        if (try std.text.rfind(raw, "/")) is .Ok(at) {
+            if at > 0 {
+                let body = raw[1..at].clone()
+                let flags = raw[at + 1..].clone()
+                let pat: str = ""
+                if flags.contains("i") {
+                    pat.push("(?i)")
+                }
+                if flags.contains("s") {
+                    pat.push("(?s)")
+                }
+                pat.push(body)
+                (pat, flags)
+            } else {
+                (raw.clone(), "")
+            }
+        } else {
+            (raw.clone(), "")
+        }
+    } else {
+        (raw.clone(), "")
+    }
+}
+
+priv fn casing_ok(text: str, opts: CasingOpts) -> bool {
+    if opts.separator is .Some(sep) {
+        if text == sep && opts.allow_leading {
+            true
+        } else {
+            casing_with_sep(text, opts, sep)
+        }
+    } else {
+        group_ok(text, opts)
+    }
+}
+
+priv fn casing_with_sep(text: str, opts: CasingOpts, sep: str) -> bool {
+    if sep.is_empty() {
+        group_ok(text, opts)
+    } else {
+        let body: str = text.clone()
+        if opts.allow_leading && body.starts_with(sep) {
+            body = body[sep.len()..].clone()
+        }
+        if body.is_empty() {
+            false
+        } else {
+            let parts = body.split(sep)
+            let ok: bool = true
+            for p in parts {
+                if p.is_empty() || !group_ok(p, opts) {
+                    ok = false
+                }
+            }
+            ok
+        }
+    }
+}
+
+priv fn group_ok(text: str, opts: CasingOpts) -> bool {
+    if text.is_empty() {
+        false
+    } else if opts.disallow_digits && has_digit(text) {
+        false
+    } else if opts.kind == "flat" {
+        flat_ok(text)
+    } else if opts.kind == "camel" {
+        camel_ok(text)
+    } else if opts.kind == "pascal" {
+        pascal_ok(text)
+    } else if opts.kind == "kebab" {
+        separated_ok(text, '-', false)
+    } else if opts.kind == "cobol" {
+        separated_ok(text, '-', true)
+    } else if opts.kind == "snake" {
+        separated_ok(text, '_', false)
+    } else if opts.kind == "macro" {
+        separated_ok(text, '_', true)
+    } else {
+        false
+    }
+}
+
+priv fn flat_ok(text: str) -> bool {
+    let i: u64 = 0
+    let n: u64 = text.len()
+    if n == 0 || !is_lower(text.byte(0)) {
+        false
+    } else {
+        let ok: bool = true
+        while i < n {
+            let b: u8 = text.byte(i)
+            if !is_lower(b) && !is_digit(b) {
+                ok = false
+            }
+            i += 1
+        }
+        ok
+    }
+}
+
+priv fn camel_ok(text: str) -> bool {
+    hump_ok(text, false)
+}
+
+priv fn pascal_ok(text: str) -> bool {
+    hump_ok(text, true)
+}
+
+priv fn hump_ok(text: str, pascal: bool) -> bool {
+    if text.is_empty() {
+        false
+    } else if pascal {
+        if !is_upper(text.byte(0)) {
+            false
+        } else {
+            hump_rest(text)
+        }
+    } else if !is_lower(text.byte(0)) {
+        false
+    } else {
+        hump_rest(text)
+    }
+}
+
+priv fn hump_rest(text: str) -> bool {
+    let n: u64 = text.len()
+    let i: u64 = 1
+    while i < n && (is_lower(text.byte(i)) || is_digit(text.byte(i))) {
+        i += 1
+    }
+    while i < n {
+        let b: u8 = text.byte(i)
+        if !is_upper(b) && !is_digit(b) {
+            return false
+        }
+        i += 1
+        if i == n {
+            return true
+        }
+        if !is_lower(text.byte(i)) && !is_digit(text.byte(i)) {
+            return false
+        }
+        while i < n && (is_lower(text.byte(i)) || is_digit(text.byte(i))) {
+            i += 1
+        }
+    }
+    true
+}
+
+priv fn separated_ok(text: str, sep: u8, upper: bool) -> bool {
+    if text.is_empty() {
+        false
+    } else if upper {
+        if !is_upper(text.byte(0)) {
+            false
+        } else {
+            separated_body(text, sep, true)
+        }
+    } else if !is_lower(text.byte(0)) {
+        false
+    } else {
+        separated_body(text, sep, false)
+    }
+}
+
+priv fn separated_body(text: str, sep: u8, upper: bool) -> bool {
+    if text.byte(text.len() - 1) == sep {
+        false
+    } else {
+        let ok: bool = true
+        let prev_sep: bool = false
+        for i in 0..text.len() {
+            let b: u8 = text.byte(i)
+            if b == sep {
+                if prev_sep {
+                    ok = false
+                }
+                prev_sep = true
+            } else {
+                prev_sep = false
+                if upper {
+                    if !is_upper(b) && !is_digit(b) {
+                        ok = false
+                    }
+                } else if !is_lower(b) && !is_digit(b) {
+                    ok = false
+                }
+            }
+        }
+        ok
+    }
+}
+
+priv fn has_digit(text: str) -> bool {
+    let found: bool = false
+    for i in 0..text.len() {
+        if is_digit(text.byte(i)) {
+            found = true
+        }
+    }
+    found
+}
+
+priv fn enum_eq(doc: yaml.Doc, id: yaml.NodeId, v: EnumVal) -> bool {
+    match v {
+        .Str { s } => bloodspec.node.json_type(doc, id) == "string" && (bloodspec.node.as_str(doc, id) ?? "") == s,
+        .Num { n } => (bloodspec.node.json_type(doc, id) == "integer" || bloodspec.node.json_type(doc, id) == "number") && (bloodspec.node.as_number(doc, id) ?? n + 1.0) == n,
+        .Bool { b } => bloodspec.node.as_bool(doc, id) is .Some(got) && got == b,
+        .Null => bloodspec.node.is_null(doc, id),
+    }
+}
+
+priv fn length_of(doc: yaml.Doc, id: yaml.NodeId) -> Option<f64> {
+    let t = bloodspec.node.json_type(doc, id)
+    if t == "string" {
+        .Some(char_len(bloodspec.node.as_str(doc, id) ?? "").to_f64())
+    } else if t == "array" {
+        .Some(bloodspec.node.seq_items(doc, id).len().to_f64())
+    } else if t == "object" {
+        .Some(bloodspec.node.map_keys(doc, id).len().to_f64())
+    } else if t == "integer" || t == "number" {
+        bloodspec.node.as_number(doc, id)
+    } else {
+        .None
+    }
+}
+
+priv fn char_len(s: str) -> u64 {
+    let n: u64 = 0
+    for _c in s.chars() {
+        n += 1
+    }
+    n
+}
+
+priv fn alpha_strings(doc: yaml.Doc, items: Vec<yaml.NodeId>) -> Outcome {
+    let names: Vec<str> = []
+    for it in items {
+        if bloodspec.node.json_type(doc, it) != "string" {
+            return fail_msg("alphabetical expects an array of strings")
+        }
+        names.push(bloodspec.node.as_str(doc, it) ?? "")
+    }
+    alpha_names(names)
+}
+
+priv fn alpha_objects(doc: yaml.Doc, items: Vec<yaml.NodeId>, key: str) -> Outcome {
+    let names: Vec<str> = []
+    for it in items {
+        if bloodspec.node.get(doc, it, key) is .Some(v) {
+            if bloodspec.node.json_type(doc, v) != "string" {
+                return fail_msg("alphabetical keyedBy values must be strings")
+            }
+            names.push(bloodspec.node.as_str(doc, v) ?? "")
+        } else {
+            return fail_msg("alphabetical keyedBy property is missing")
+        }
+    }
+    alpha_names(names)
+}
+
+priv fn alpha_names(names: Vec<str>) -> Outcome {
+    let i: u64 = 1
+    while i < names.len() {
+        if names[i - 1] > names[i] {
+            return fail_msg("must be in alphabetical order")
+        }
+        i += 1
+    }
+    pass()
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_lower(b: u8) -> bool {
+    b >= 'a' && b <= 'z'
+}
+
+priv fn is_upper(b: u8) -> bool {
+    b >= 'A' && b <= 'Z'
+}
