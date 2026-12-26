@@ -157,6 +157,38 @@ test "rejects malformed UTF-8" {
     assert failed
 }
 
+test "accepts alias expansion within a nonzero budget" {
+    let opts = yaml.Options {
+        max_alias_expansions: 8,
+        allow_duplicate_keys: false,
+        validate_aliases: true,
+        max_input_bytes: 4096,
+        max_depth: 32,
+        max_nodes: 1000,
+        max_decoded_bytes: 4096,
+    }
+    let doc = load_text_with("alias.yaml", "a: &a 1\nb: *a\n", opts)?
+    let root = doc.doc.root_id() ?? yaml.NodeId { idx: 0 }
+    assert doc.doc.get(root, "b") is .Some(_)
+}
+
+test "alias budget of 1 accepts a single alias hop" {
+    let opts = yaml.Options {
+        max_alias_expansions: 1,
+        allow_duplicate_keys: false,
+        validate_aliases: true,
+        max_input_bytes: 4096,
+        max_depth: 32,
+        max_nodes: 1000,
+        max_decoded_bytes: 4096,
+    }
+    let doc = load_text_with("alias.yaml", "a: &a 1\nb: *a\n", opts)?
+    let root = doc.doc.root_id() ?? yaml.NodeId { idx: 0 }
+    let b = doc.doc.get(root, "b") ?? yaml.NodeId { idx: 0 }
+    let resolved = doc.doc.resolve(b) ?? b
+    assert (doc.doc.as_i64(resolved) ?? 0) == 1
+}
+
 test "rejects alias expansion over budget" {
     let opts = yaml.Options {
         max_alias_expansions: 0,

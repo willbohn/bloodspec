@@ -1,0 +1,585 @@
+/// OpenAPI 3.0.x and 3.1.x structural validation.
+namespace bloodspec.openapi
+
+/// Detected OpenAPI family.
+@derive(Copy, Eq) pub enum Version {
+    V30
+    V31
+}
+
+/// Reads and checks the root `openapi` field.
+pub fn detect_version(resolver: bloodspec.ref.Resolver, doc_idx: u64, mut diags: Vec<bloodspec.diag.Diagnostic>) -> Option<Version> {
+    let loaded = resolver.doc(doc_idx)
+    let root = loaded.doc.root_id() ?? yaml.NodeId { idx: 0 }
+    if bloodspec.node.get(loaded.doc, root, "openapi") is .Some(v) {
+        if bloodspec.node.as_str(loaded.doc, v) is .Some(s) {
+            if is_version(s, "3.0.") {
+                .Some(.V30)
+            } else if is_version(s, "3.1.") {
+                .Some(.V31)
+            } else {
+                emit(resolver, doc_idx, v, "openapi_version", "unsupported OpenAPI version '$s'", mut diags)
+                .None
+            }
+        } else {
+            emit(resolver, doc_idx, v, "openapi_version", "openapi must be a version string", mut diags)
+            .None
+        }
+    } else {
+        emit(resolver, doc_idx, root, "openapi_version", "missing required field 'openapi'", mut diags)
+        .None
+    }
+}
+
+/// Validates OpenAPI structure, `$ref`s, and schemas in document `doc_idx`.
+pub fn validate(mut resolver: bloodspec.ref.Resolver, doc_idx: u64, mut diags: Vec<bloodspec.diag.Diagnostic>) -> () needs { std.sys.Fs } {
+    let .Some(ver) = detect_version(resolver, doc_idx, mut diags) else {
+        walk_refs(mut resolver, doc_idx, mut diags)
+        return
+    }
+    let loaded = resolver.doc(doc_idx)
+    let root = loaded.doc.root_id() ?? yaml.NodeId { idx: 0 }
+    if !bloodspec.node.is_map(loaded.doc, root) {
+        emit(resolver, doc_idx, root, "openapi_root", "OpenAPI document must be an object", mut diags)
+        return
+    }
+    check_info(resolver, doc_idx, root, mut diags)
+    check_root_presence(resolver, doc_idx, root, ver, mut diags)
+    if bloodspec.node.get(loaded.doc, root, "servers") is .Some(s) {
+        check_servers(resolver, doc_idx, s, mut diags)
+    }
+    if bloodspec.node.get(loaded.doc, root, "paths") is .Some(p) {
+        check_paths(mut resolver, doc_idx, p, ver, mut diags)
+    }
+    if bloodspec.node.get(loaded.doc, root, "webhooks") is .Some(w) {
+        if ver is .V31 {
+            check_paths(mut resolver, doc_idx, w, ver, mut diags)
+        }
+    }
+    if bloodspec.node.get(loaded.doc, root, "components") is .Some(c) {
+        check_components(mut resolver, doc_idx, c, ver, mut diags)
+    }
+    walk_refs(mut resolver, doc_idx, mut diags)
+}
+
+priv fn is_version(s: str, prefix: str) -> bool {
+    if !s.starts_with(prefix) {
+        false
+    } else {
+        let rest = s[prefix.len()..]
+        if rest.is_empty() {
+            false
+        } else {
+            let ok: bool = true
+            for c in rest.chars() {
+                if c < 48 || c > 57 {
+                    ok = false
+                }
+            }
+            ok
+        }
+    }
+}
+
+priv fn check_info(resolver: bloodspec.ref.Resolver, doc_idx: u64, root: yaml.NodeId, mut diags: Vec<bloodspec.diag.Diagnostic>) {
+    let loaded = resolver.doc(doc_idx)
+    if bloodspec.node.get(loaded.doc, root, "info") is .Some(info) {
+        if bloodspec.node.is_map(loaded.doc, info) {
+            require_string(resolver, doc_idx, info, "title", mut diags)
+            require_string(resolver, doc_idx, info, "version", mut diags)
+        } else {
+            emit(resolver, doc_idx, info, "info", "info must be an object", mut diags)
+        }
+    } else {
+        emit(resolver, doc_idx, root, "info", "missing required field 'info'", mut diags)
+    }
+}
+
+priv fn check_root_presence(resolver: bloodspec.ref.Resolver, doc_idx: u64, root: yaml.NodeId, ver: Version, mut diags: Vec<bloodspec.diag.Diagnostic>) {
+    let loaded = resolver.doc(doc_idx)
+    match ver {
+        .V30 => {
+            if bloodspec.node.get(loaded.doc, root, "paths") is .None {
+                emit(resolver, doc_idx, root, "paths", "OpenAPI 3.0 requires 'paths'", mut diags)
+            }
+        },
+        .V31 => {
+            let has_paths = bloodspec.node.get(loaded.doc, root, "paths") is .Some(_)
+            let has_hooks = bloodspec.node.get(loaded.doc, root, "webhooks") is .Some(_)
+            let has_comp = bloodspec.node.get(loaded.doc, root, "components") is .Some(_)
+            if !has_paths && !has_hooks && !has_comp {
+                emit(resolver, doc_idx, root, "paths", "OpenAPI 3.1 requires at least one of paths, webhooks, or components", mut diags)
+            }
+        },
+    }
+}
+
+priv fn check_servers(resolver: bloodspec.ref.Resolver, doc_idx: u64, servers: yaml.NodeId, mut diags: Vec<bloodspec.diag.Diagnostic>) {
+    let loaded = resolver.doc(doc_idx)
+    if !bloodspec.node.is_seq(loaded.doc, servers) {
+        emit(resolver, doc_idx, servers, "servers", "servers must be an array", mut diags)
+        return
+    }
+    for s in bloodspec.node.seq_items(loaded.doc, servers) {
+        if bloodspec.node.is_map(loaded.doc, s) {
+            require_string(resolver, doc_idx, s, "url", mut diags)
+            if bloodspec.node.get(loaded.doc, s, "variables") is .Some(vars) {
+                check_server_vars(resolver, doc_idx, vars, mut diags)
+            }
+        } else {
+            emit(resolver, doc_idx, s, "servers", "server must be an object", mut diags)
+        }
+    }
+}
+
+priv fn check_server_vars(resolver: bloodspec.ref.Resolver, doc_idx: u64, vars: yaml.NodeId, mut diags: Vec<bloodspec.diag.Diagnostic>) {
+    let loaded = resolver.doc(doc_idx)
+    if !bloodspec.node.is_map(loaded.doc, vars) {
+        emit(resolver, doc_idx, vars, "servers", "server variables must be an object", mut diags)
+        return
+    }
+    for k in bloodspec.node.map_keys(loaded.doc, vars) {
+        let name = bloodspec.node.as_str(loaded.doc, k) ?? ""
+        if bloodspec.node.get(loaded.doc, vars, name) is .Some(v) {
+            if bloodspec.node.is_map(loaded.doc, v) {
+                if bloodspec.node.get(loaded.doc, v, "default") is .Some(d) {
+                    if bloodspec.node.as_str(loaded.doc, d) is .Some(def) {
+                        if bloodspec.node.get(loaded.doc, v, "enum") is .Some(en) {
+                            if bloodspec.node.is_seq(loaded.doc, en) {
+                                let found: bool = false
+                                for it in bloodspec.node.seq_items(loaded.doc, en) {
+                                    if (bloodspec.node.as_str(loaded.doc, it) ?? "") == def {
+                                        found = true
+                                    }
+                                }
+                                if !found {
+                                    emit(resolver, doc_idx, d, "servers", "server variable default must be one of enum", mut diags)
+                                }
+                            } else {
+                                emit(resolver, doc_idx, en, "servers", "server variable enum must be an array", mut diags)
+                            }
+                        }
+                    } else {
+                        emit(resolver, doc_idx, d, "servers", "server variable default must be a string", mut diags)
+                    }
+                } else {
+                    emit(resolver, doc_idx, v, "servers", "server variable default is required", mut diags)
+                }
+            } else {
+                emit(resolver, doc_idx, v, "servers", "server variable must be an object", mut diags)
+            }
+        }
+    }
+}
+
+priv fn check_paths(mut resolver: bloodspec.ref.Resolver, doc_idx: u64, paths: yaml.NodeId, ver: Version, mut diags: Vec<bloodspec.diag.Diagnostic>) -> () needs { std.sys.Fs } {
+    let loaded = resolver.doc(doc_idx)
+    if !bloodspec.node.is_map(loaded.doc, paths) {
+        emit(resolver, doc_idx, paths, "paths", "paths must be an object", mut diags)
+        return
+    }
+    for k in bloodspec.node.map_keys(loaded.doc, paths) {
+        let path = bloodspec.node.as_str(loaded.doc, k) ?? ""
+        if path.starts_with("x-") {
+            continue
+        }
+        if !path.starts_with("/") {
+            emit(resolver, doc_idx, k, "path_key", "path key must start with '/'", mut diags)
+        }
+        if bloodspec.node.get(loaded.doc, paths, path) is .Some(item) {
+            check_path_item(mut resolver, doc_idx, item, path, ver, mut diags)
+        }
+    }
+}
+
+priv fn check_path_item(mut resolver: bloodspec.ref.Resolver, doc_idx: u64, item: yaml.NodeId, path: str, ver: Version, mut diags: Vec<bloodspec.diag.Diagnostic>) -> () needs { std.sys.Fs } {
+    let loaded = resolver.doc(doc_idx)
+    let target_doc: u64 = doc_idx
+    let target = bloodspec.node.resolved(loaded.doc, item)
+    if bloodspec.node.ref_of(loaded.doc, target) is .Some(raw) {
+        try {
+            let t = resolver.resolve(doc_idx, raw)?
+            let d = resolver.deref(t)?
+            target_doc = d.doc
+            target = d.node
+        } catch {
+            err => {
+                emit_ref(resolver, doc_idx, item, err, mut diags)
+                return
+            },
+        }
+    }
+    let tloaded = resolver.doc(target_doc)
+    if !bloodspec.node.is_map(tloaded.doc, target) {
+        emit(resolver, doc_idx, item, "path_item", "path item must be an object", mut diags)
+        return
+    }
+    let path_params = collect_params(mut resolver, target_doc, target, mut diags)
+    for k in bloodspec.node.map_keys(tloaded.doc, target) {
+        let key = bloodspec.node.as_str(tloaded.doc, k) ?? ""
+        if is_method(key) {
+            if bloodspec.node.get(tloaded.doc, target, key) is .Some(op) {
+                check_operation(mut resolver, target_doc, op, path, path_params, ver, mut diags)
+            }
+        } else if key == "parameters" {
+            if bloodspec.node.get(tloaded.doc, target, key) is .Some(ps) {
+                check_param_list(mut resolver, target_doc, ps, mut diags)
+            }
+        } else if key == "servers" {
+            if bloodspec.node.get(tloaded.doc, target, key) is .Some(s) {
+                check_servers(resolver, target_doc, s, mut diags)
+            }
+        } else if !is_path_item_field(key) {
+            emit(resolver, target_doc, k, "path_item", "invalid path item field '$key'", mut diags)
+        }
+    }
+    check_path_templates(resolver, target_doc, target, path, path_params, mut diags)
+}
+
+priv fn check_operation(mut resolver: bloodspec.ref.Resolver, doc_idx: u64, op: yaml.NodeId, path: str, path_params: Vec<str>, ver: Version, mut diags: Vec<bloodspec.diag.Diagnostic>) -> () needs { std.sys.Fs } {
+    let loaded = resolver.doc(doc_idx)
+    let target = bloodspec.node.resolved(loaded.doc, op)
+    if !bloodspec.node.is_map(loaded.doc, target) {
+        emit(resolver, doc_idx, op, "operation", "operation must be an object", mut diags)
+        return
+    }
+    if bloodspec.node.get(loaded.doc, target, "responses") is .Some(rs) {
+        check_responses(mut resolver, doc_idx, rs, ver, mut diags)
+    } else if ver is .V30 {
+        emit(resolver, doc_idx, target, "responses", "operation responses are required", mut diags)
+    }
+    let op_params = collect_params(mut resolver, doc_idx, target, mut diags)
+    if bloodspec.node.get(loaded.doc, target, "parameters") is .Some(ps) {
+        check_param_list(mut resolver, doc_idx, ps, mut diags)
+    }
+    if bloodspec.node.get(loaded.doc, target, "requestBody") is .Some(rb) {
+        check_request_body(mut resolver, doc_idx, rb, ver, mut diags)
+    }
+    let merged = merge_params(path_params, op_params)
+    check_path_templates(resolver, doc_idx, target, path, merged, mut diags)
+}
+
+priv fn check_responses(mut resolver: bloodspec.ref.Resolver, doc_idx: u64, rs: yaml.NodeId, ver: Version, mut diags: Vec<bloodspec.diag.Diagnostic>) -> () needs { std.sys.Fs } {
+    let loaded = resolver.doc(doc_idx)
+    if !bloodspec.node.is_map(loaded.doc, rs) {
+        emit(resolver, doc_idx, rs, "responses", "responses must be an object", mut diags)
+        return
+    }
+    for v in bloodspec.node.map_values(loaded.doc, rs) {
+        check_response(mut resolver, doc_idx, v, ver, mut diags)
+    }
+}
+
+priv fn check_response(mut resolver: bloodspec.ref.Resolver, doc_idx: u64, resp: yaml.NodeId, ver: Version, mut diags: Vec<bloodspec.diag.Diagnostic>) -> () needs { std.sys.Fs } {
+    let loaded = resolver.doc(doc_idx)
+    let target_doc: u64 = doc_idx
+    let target = bloodspec.node.resolved(loaded.doc, resp)
+    if bloodspec.node.ref_of(loaded.doc, target) is .Some(raw) {
+        try {
+            let t = resolver.resolve(doc_idx, raw)?
+            let d = resolver.deref(t)?
+            target_doc = d.doc
+            target = d.node
+        } catch {
+            err => {
+                emit_ref(resolver, doc_idx, resp, err, mut diags)
+                return
+            },
+        }
+    }
+    let tloaded = resolver.doc(target_doc)
+    if bloodspec.node.is_map(tloaded.doc, target) {
+        if bloodspec.node.get(tloaded.doc, target, "description") is .None {
+            emit(resolver, target_doc, target, "response", "response description is required", mut diags)
+        }
+        if bloodspec.node.get(tloaded.doc, target, "content") is .Some(c) {
+            check_content(mut resolver, target_doc, c, ver, mut diags)
+        }
+    }
+}
+
+priv fn check_request_body(mut resolver: bloodspec.ref.Resolver, doc_idx: u64, rb: yaml.NodeId, ver: Version, mut diags: Vec<bloodspec.diag.Diagnostic>) -> () needs { std.sys.Fs } {
+    let loaded = resolver.doc(doc_idx)
+    let target_doc: u64 = doc_idx
+    let target = bloodspec.node.resolved(loaded.doc, rb)
+    if bloodspec.node.ref_of(loaded.doc, target) is .Some(raw) {
+        try {
+            let t = resolver.resolve(doc_idx, raw)?
+            let d = resolver.deref(t)?
+            target_doc = d.doc
+            target = d.node
+        } catch {
+            err => {
+                emit_ref(resolver, doc_idx, rb, err, mut diags)
+                return
+            },
+        }
+    }
+    let tloaded = resolver.doc(target_doc)
+    if bloodspec.node.get(tloaded.doc, target, "content") is .Some(c) {
+        check_content(mut resolver, target_doc, c, ver, mut diags)
+    }
+}
+
+priv fn check_content(mut resolver: bloodspec.ref.Resolver, doc_idx: u64, content: yaml.NodeId, ver: Version, mut diags: Vec<bloodspec.diag.Diagnostic>) -> () needs { std.sys.Fs } {
+    let loaded = resolver.doc(doc_idx)
+    if bloodspec.node.is_map(loaded.doc, content) {
+        for v in bloodspec.node.map_values(loaded.doc, content) {
+            if bloodspec.node.get(loaded.doc, v, "schema") is .Some(s) {
+                let dialect = bloodspec.schema.dialect_for_oas(ver is .V31)
+                bloodspec.schema.validate_schema(mut resolver, doc_idx, s, dialect, mut diags)
+            }
+        }
+    }
+}
+
+priv fn check_param_list(mut resolver: bloodspec.ref.Resolver, doc_idx: u64, ps: yaml.NodeId, mut diags: Vec<bloodspec.diag.Diagnostic>) -> () needs { std.sys.Fs } {
+    let loaded = resolver.doc(doc_idx)
+    if !bloodspec.node.is_seq(loaded.doc, ps) {
+        emit(resolver, doc_idx, ps, "parameters", "parameters must be an array", mut diags)
+        return
+    }
+    for p in bloodspec.node.seq_items(loaded.doc, ps) {
+        check_parameter(mut resolver, doc_idx, p, mut diags)
+    }
+}
+
+priv fn check_parameter(mut resolver: bloodspec.ref.Resolver, doc_idx: u64, p: yaml.NodeId, mut diags: Vec<bloodspec.diag.Diagnostic>) -> () needs { std.sys.Fs } {
+    let loaded = resolver.doc(doc_idx)
+    let target_doc: u64 = doc_idx
+    let target = bloodspec.node.resolved(loaded.doc, p)
+    if bloodspec.node.ref_of(loaded.doc, target) is .Some(raw) {
+        try {
+            let t = resolver.resolve(doc_idx, raw)?
+            let d = resolver.deref(t)?
+            target_doc = d.doc
+            target = d.node
+        } catch {
+            err => {
+                emit_ref(resolver, doc_idx, p, err, mut diags)
+                return
+            },
+        }
+    }
+    let tloaded = resolver.doc(target_doc)
+    if !bloodspec.node.is_map(tloaded.doc, target) {
+        emit(resolver, doc_idx, p, "parameter", "parameter must be an object", mut diags)
+        return
+    }
+    require_string(resolver, target_doc, target, "name", mut diags)
+    if bloodspec.node.get(tloaded.doc, target, "in") is .Some(inn) {
+        if bloodspec.node.as_str(tloaded.doc, inn) is .Some(loc) {
+            if loc != "query" && loc != "header" && loc != "path" && loc != "cookie" {
+                emit(resolver, target_doc, inn, "parameter", "parameter 'in' must be query, header, path, or cookie", mut diags)
+            }
+            if loc == "path" {
+                if bloodspec.node.get(tloaded.doc, target, "required") is .Some(r) {
+                    if !(bloodspec.node.as_bool(tloaded.doc, r) ?? false) {
+                        emit(resolver, target_doc, r, "parameter", "path parameters must have required: true", mut diags)
+                    }
+                } else {
+                    emit(resolver, target_doc, target, "parameter", "path parameters must have required: true", mut diags)
+                }
+            }
+        } else {
+            emit(resolver, target_doc, inn, "parameter", "parameter 'in' must be a string", mut diags)
+        }
+    } else {
+        emit(resolver, target_doc, target, "parameter", "parameter 'in' is required", mut diags)
+    }
+}
+
+priv fn collect_params(mut resolver: bloodspec.ref.Resolver, doc_idx: u64, obj: yaml.NodeId, mut diags: Vec<bloodspec.diag.Diagnostic>) -> Vec<str> needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    let loaded = resolver.doc(doc_idx)
+    if bloodspec.node.get(loaded.doc, obj, "parameters") is .Some(ps) {
+        for p in bloodspec.node.seq_items(loaded.doc, ps) {
+            let target_doc: u64 = doc_idx
+            let target = p
+            let ploaded = resolver.doc(doc_idx)
+            if bloodspec.node.ref_of(ploaded.doc, p) is .Some(raw) {
+                try {
+                    let t = resolver.resolve(doc_idx, raw)?
+                    let d = resolver.deref(t)?
+                    target_doc = d.doc
+                    target = d.node
+                } catch {
+                    err => emit_ref(resolver, doc_idx, p, err, mut diags),
+                }
+            }
+            let tloaded = resolver.doc(target_doc)
+            if (bloodspec.node.as_str(tloaded.doc, bloodspec.node.get(tloaded.doc, target, "in") ?? target) ?? "") == "path" {
+                if bloodspec.node.get(tloaded.doc, target, "name") is .Some(n) {
+                    names.push(bloodspec.node.as_str(tloaded.doc, n) ?? "")
+                }
+            }
+        }
+    }
+    names
+}
+
+priv fn merge_params(a: Vec<str>, b: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in a {
+        out.push(x.clone())
+    }
+    for y in b {
+        if !out.contains(y) {
+            out.push(y.clone())
+        }
+    }
+    out
+}
+
+priv fn check_path_templates(resolver: bloodspec.ref.Resolver, doc_idx: u64, at: yaml.NodeId, path: str, declared: Vec<str>, mut diags: Vec<bloodspec.diag.Diagnostic>) {
+    let needed = template_names(path)
+    for n in needed {
+        if !declared.contains(n) {
+            emit(resolver, doc_idx, at, "path_param", "path template '{$n}' has no matching in:path parameter", mut diags)
+        }
+    }
+    for d in declared {
+        if !needed.contains(d) {
+            emit(resolver, doc_idx, at, "path_param", "path parameter '$d' is not present in the path template", mut diags)
+        }
+    }
+}
+
+priv fn template_names(path: str) -> Vec<str> {
+    let names: Vec<str> = []
+    let n: u64 = path.len()
+    let i: u64 = 0
+    while i < n {
+        if path.byte(i) == '{' {
+            let j: u64 = i + 1
+            while j < n && path.byte(j) != '}' {
+                j += 1
+            }
+            if j < n && j > i + 1 {
+                names.push(path[i + 1..j].clone())
+            }
+            i = j + 1
+        } else {
+            i += 1
+        }
+    }
+    names
+}
+
+priv fn check_components(mut resolver: bloodspec.ref.Resolver, doc_idx: u64, comps: yaml.NodeId, ver: Version, mut diags: Vec<bloodspec.diag.Diagnostic>) -> () needs { std.sys.Fs } {
+    let loaded = resolver.doc(doc_idx)
+    if !bloodspec.node.is_map(loaded.doc, comps) {
+        emit(resolver, doc_idx, comps, "components", "components must be an object", mut diags)
+        return
+    }
+    for k in bloodspec.node.map_keys(loaded.doc, comps) {
+        let section = bloodspec.node.as_str(loaded.doc, k) ?? ""
+        if section.starts_with("x-") {
+            continue
+        }
+        if !is_component_section(section) {
+            emit(resolver, doc_idx, k, "components", "unknown components section '$section'", mut diags)
+        }
+        if bloodspec.node.get(loaded.doc, comps, section) is .Some(map) {
+            if bloodspec.node.is_map(loaded.doc, map) {
+                for ck in bloodspec.node.map_keys(loaded.doc, map) {
+                    let name = bloodspec.node.as_str(loaded.doc, ck) ?? ""
+                    if !component_name_ok(name) {
+                        emit(resolver, doc_idx, ck, "components", "component key '$name' must match ^[a-zA-Z0-9._-]+$", mut diags)
+                    }
+                    if bloodspec.node.get(loaded.doc, map, name) is .Some(val) {
+                        if section == "schemas" {
+                            let dialect = bloodspec.schema.dialect_for_oas(ver is .V31)
+                            bloodspec.schema.validate_schema(mut resolver, doc_idx, val, dialect, mut diags)
+                        } else if section == "parameters" {
+                            check_parameter(mut resolver, doc_idx, val, mut diags)
+                        } else if section == "responses" {
+                            check_response(mut resolver, doc_idx, val, ver, mut diags)
+                        } else if section == "requestBodies" {
+                            check_request_body(mut resolver, doc_idx, val, ver, mut diags)
+                        }
+                    }
+                }
+            } else {
+                emit(resolver, doc_idx, map, "components", "components.$section must be an object", mut diags)
+            }
+        }
+    }
+}
+
+priv fn walk_refs(mut resolver: bloodspec.ref.Resolver, doc_idx: u64, mut diags: Vec<bloodspec.diag.Diagnostic>) -> () needs { std.sys.Fs } {
+    let loaded = resolver.doc(doc_idx)
+    let n: u64 = loaded.doc.node_count()
+    for i in 0..n {
+        let id = yaml.NodeId { idx: i.to_u32() }
+        if loaded.doc.kind(id) is .Map {
+            if bloodspec.node.ref_of(loaded.doc, id) is .Some(raw) {
+                resolver.reset_stack()
+                try {
+                    let t = resolver.resolve(doc_idx, raw)?
+                    let _ = resolver.deref(t)?
+                } catch {
+                    err => emit_ref(resolver, doc_idx, id, err, mut diags),
+                }
+            }
+        }
+    }
+}
+
+priv fn is_method(key: str) -> bool {
+    key == "get" || key == "put" || key == "post" || key == "delete" || key == "options" || key == "head" || key == "patch" || key == "trace"
+}
+
+priv fn is_path_item_field(key: str) -> bool {
+    key == "summary" || key == "description" || key == "servers" || key == "parameters" || key == "$$ref" || key.starts_with("x-") || is_method(key)
+}
+
+priv fn is_component_section(name: str) -> bool {
+    name == "schemas" || name == "responses" || name == "parameters" || name == "examples" || name == "requestBodies" || name == "headers" || name == "securitySchemes" || name == "links" || name == "callbacks" || name == "pathItems"
+}
+
+priv fn component_name_ok(name: str) -> bool {
+    if name.is_empty() {
+        false
+    } else {
+        let ok: bool = true
+        let i: u64 = 0
+        while i < name.len() {
+            let b: u8 = name.byte(i)
+            let alnum = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            if !alnum && b != '.' && b != '_' && b != '-' {
+                ok = false
+            }
+            i += 1
+        }
+        ok
+    }
+}
+
+priv fn require_string(resolver: bloodspec.ref.Resolver, doc_idx: u64, obj: yaml.NodeId, key: str, mut diags: Vec<bloodspec.diag.Diagnostic>) {
+    let loaded = resolver.doc(doc_idx)
+    if bloodspec.node.get(loaded.doc, obj, key) is .Some(v) {
+        if bloodspec.node.as_str(loaded.doc, v) is .None {
+            emit(resolver, doc_idx, v, key, "$key must be a string", mut diags)
+        }
+    } else {
+        emit(resolver, doc_idx, obj, key, "missing required field '$key'", mut diags)
+    }
+}
+
+priv fn emit(resolver: bloodspec.ref.Resolver, doc_idx: u64, id: yaml.NodeId, code: str, message: str, mut diags: Vec<bloodspec.diag.Diagnostic>) {
+    let loaded = resolver.doc(doc_idx)
+    let loc = bloodspec.node.loc_of(loaded, resolver.offsets[doc_idx].clone(), id)
+    diags.push(bloodspec.diag.Diagnostic {
+        path: loaded.path.clone(),
+        line: loc.line,
+        col: loc.col,
+        code: code.clone(),
+        message: message.clone(),
+    })
+}
+
+priv fn emit_ref(resolver: bloodspec.ref.Resolver, doc_idx: u64, id: yaml.NodeId, err: bloodspec.ref.RefError, mut diags: Vec<bloodspec.diag.Diagnostic>) {
+    let span_id = bloodspec.node.ref_node(resolver.doc(doc_idx).doc, id) ?? id
+    emit(resolver, doc_idx, span_id, err.code(), err.message(), mut diags)
+}

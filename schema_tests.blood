@@ -1,0 +1,131 @@
+namespace bloodspec.schema
+
+priv fn diags_for_schema(src: str, dialect: Dialect) -> Vec<bloodspec.diag.Diagnostic> needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, bloodspec.load.LoadError } {
+    let loaded = bloodspec.load.load_bytes_with("schema.json", src, bloodspec.load.default_options())?
+    let r = bloodspec.ref.Resolver.new()?
+    let idx = r.add_doc(move loaded)
+    let root = r.docs[idx].doc.root_id() ?? yaml.NodeId { idx: 0 }
+    let diags: Vec<bloodspec.diag.Diagnostic> = []
+    validate_schema(mut r, idx, root, dialect, mut diags)
+    diags
+}
+
+priv fn diags_for_instance(schema: str, instance: str, dialect: Dialect) -> Vec<bloodspec.diag.Diagnostic> needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, bloodspec.load.LoadError } {
+    let s = bloodspec.load.load_bytes_with("schema.json", schema, bloodspec.load.default_options())?
+    let i = bloodspec.load.load_bytes_with("inst.json", instance, bloodspec.load.default_options())?
+    let r = bloodspec.ref.Resolver.new()?
+    let sidx = r.add_doc(move s)
+    let iidx = r.add_doc(move i)
+    let schema_root = r.docs[sidx].doc.root_id() ?? yaml.NodeId { idx: 0 }
+    let inst_root = r.docs[iidx].doc.root_id() ?? yaml.NodeId { idx: 0 }
+    let diags: Vec<bloodspec.diag.Diagnostic> = []
+    validate_instance(mut r, sidx, schema_root, iidx, inst_root, dialect, mut diags)
+    diags
+}
+
+test "valid draft 2020-12 schema is clean" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let diags = diags_for_schema("{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}},\"required\":[\"id\"]}", .Draft202012)?
+        assert diags.is_empty()
+    }
+}
+
+test "minimum greater than maximum is rejected" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let diags = diags_for_schema("{\"type\":\"number\",\"minimum\":5,\"maximum\":1}", .Draft07)?
+        assert !diags.is_empty()
+        assert diags[0].code == "minimum"
+    }
+}
+
+test "multipleOf must be positive" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let diags = diags_for_schema("{\"type\":\"number\",\"multipleOf\":0}", .Draft04)?
+        assert !diags.is_empty()
+        assert diags[0].code == "multipleOf"
+    }
+}
+
+test "invalid pattern is rejected" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let diags = diags_for_schema("{\"type\":\"string\",\"pattern\":\"[\"}", .Draft202012)?
+        assert !diags.is_empty()
+        assert diags[0].code == "pattern"
+    }
+}
+
+test "OAS 3.0 type must be a string" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let diags = diags_for_schema("{\"type\":[\"string\",\"null\"]}", .Oas30)?
+        assert !diags.is_empty()
+    }
+}
+
+test "OAS 3.0 nullable must be boolean" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let diags = diags_for_schema("{\"type\":\"string\",\"nullable\":\"yes\"}", .Oas30)?
+        assert !diags.is_empty()
+        assert diags[0].code == "nullable"
+    }
+}
+
+test "instance type and required properties" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let ok = diags_for_instance("{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}},\"required\":[\"id\"]}", "{\"id\":\"a\"}", .Draft202012)?
+        assert ok.is_empty()
+        let bad = diags_for_instance("{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}},\"required\":[\"id\"]}", "{}", .Draft202012)?
+        assert !bad.is_empty()
+        assert bad[0].code == "required"
+    }
+}
+
+test "instance enum const and pattern" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let bad_enum = diags_for_instance("{\"enum\":[\"a\",\"b\"]}", "\"c\"", .Draft07)?
+        assert !bad_enum.is_empty()
+        let bad_pat = diags_for_instance("{\"type\":\"string\",\"pattern\":\"^[a-z]+$\"}", "\"A1\"", .Draft07)?
+        assert !bad_pat.is_empty()
+        let ok_pat = diags_for_instance("{\"type\":\"string\",\"pattern\":\"^[a-z]+$\"}", "\"abc\"", .Draft07)?
+        assert ok_pat.is_empty()
+    }
+}
+
+test "OAS 3.0 nullable accepts null" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let ok = diags_for_instance("{\"type\":\"string\",\"nullable\":true}", "null", .Oas30)?
+        assert ok.is_empty()
+        let bad = diags_for_instance("{\"type\":\"string\"}", "null", .Oas30)?
+        assert !bad.is_empty()
+    }
+}
+
+test "array uniqueItems and bounds" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let bad = diags_for_instance("{\"type\":\"array\",\"uniqueItems\":true,\"minItems\":2}", "[1,1]", .Draft202012)?
+        assert !bad.is_empty()
+    }
+}
+
+test "additionalProperties false" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let bad = diags_for_instance("{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}},\"additionalProperties\":false}", "{\"id\":\"a\",\"x\":1}", .Draft202012)?
+        assert !bad.is_empty()
+        assert bad[0].code == "additionalProperties"
+    }
+}
+
+test "oneOf requires exactly one match" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let bad = diags_for_instance("{\"oneOf\":[{\"type\":\"string\"},{\"type\":\"number\"}]}", "true", .Draft202012)?
+        assert !bad.is_empty()
+        let ok = diags_for_instance("{\"oneOf\":[{\"type\":\"string\"},{\"type\":\"number\"}]}", "\"x\"", .Draft202012)?
+        assert ok.is_empty()
+    }
+}
+
+test "draft 2020-12 prefixItems" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let bad = diags_for_instance("{\"type\":\"array\",\"prefixItems\":[{\"type\":\"string\"}]}", "[1]", .Draft202012)?
+        assert !bad.is_empty()
+    }
+}

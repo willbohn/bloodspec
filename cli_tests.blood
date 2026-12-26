@@ -9,7 +9,10 @@ test "parses lint paths and flags" {
             assert paths.len() == 2
             assert paths[0] == "a.yaml"
             assert paths[1] == "b.json"
-        }
+        },
+        .Validate { .. } => {
+            assert false
+        },
     }
 }
 
@@ -47,7 +50,7 @@ test "unknown flag is a usage error" {
 }
 
 test "lint of valid YAML exits 0" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Random.Fixed } {
         std.sys.Fs.write("ok.yaml", std.bytes.of_str("openapi: 3.0.3\ninfo:\n  title: t\n  version: 1.0.0\npaths: {}\n"))?
         std.sys.Env.Test.push_arg("lint")
         std.sys.Env.Test.push_arg("ok.yaml")
@@ -57,7 +60,7 @@ test "lint of valid YAML exits 0" {
 }
 
 test "lint of duplicate keys exits 1 with file:line:col" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Random.Fixed } {
         std.sys.Fs.write("dup.yaml", std.bytes.of_str("a: 1\na: 2\n"))?
         std.sys.Env.Test.push_arg("lint")
         std.sys.Env.Test.push_arg("dup.yaml")
@@ -69,14 +72,14 @@ test "lint of duplicate keys exits 1 with file:line:col" {
 }
 
 test "lint without paths exits 2" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Random.Fixed } {
         std.sys.Env.Test.push_arg("lint")
         assert run() == 2
     }
 }
 
 test "unknown format exits 2" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Random.Fixed } {
         std.sys.Fs.write("ok.yaml", std.bytes.of_str("a: 1\n"))?
         std.sys.Env.Test.push_arg("lint")
         std.sys.Env.Test.push_arg("--format")
@@ -87,8 +90,8 @@ test "unknown format exits 2" {
 }
 
 test "json format emits an empty array on success" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
-        std.sys.Fs.write("ok.json", std.bytes.of_str("{\"ok\":true}"))?
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.write("ok.json", std.bytes.of_str("{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"t\",\"version\":\"1.0.0\"},\"paths\":{}}"))?
         std.sys.Env.Test.push_arg("lint")
         std.sys.Env.Test.push_arg("--format")
         std.sys.Env.Test.push_arg("json")
@@ -99,7 +102,7 @@ test "json format emits an empty array on success" {
 }
 
 test "sarif format emits a 2.1.0 run" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Random.Fixed } {
         std.sys.Fs.write("bad.yaml", std.bytes.of_str("a: [\n"))?
         std.sys.Env.Test.push_arg("lint")
         std.sys.Env.Test.push_arg("--format")
@@ -114,8 +117,71 @@ test "sarif format emits a 2.1.0 run" {
     }
 }
 
+test "parses validate paths schema and format" {
+    let cmd = cli.parse<Cli>(["validate", "--schema", "schema.json", "--format", "json", "a.yaml"])?
+    match cmd {
+        .Validate { schema, format, paths } => {
+            assert (schema ?? "") == "schema.json"
+            assert format == "json"
+            assert paths.len() == 1
+            assert paths[0] == "a.yaml"
+        },
+        .Lint { .. } => {
+            assert false
+        },
+    }
+}
+
+test "lint of stdin dash through run exits 0" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Random.Fixed } {
+        std.sys.Stdio.Capture.feed_text("openapi: 3.0.3\ninfo:\n  title: t\n  version: 1.0.0\npaths: {}\n")
+        std.sys.Env.Test.push_arg("lint")
+        std.sys.Env.Test.push_arg("-")
+        assert run() == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+}
+
+test "validate with schema accepts a matching instance" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.write("schema.json", std.bytes.of_str("{\"type\":\"object\",\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"string\"}}}"))?
+        std.sys.Fs.write("ok.json", std.bytes.of_str("{\"id\":\"a\"}"))?
+        std.sys.Env.Test.push_arg("validate")
+        std.sys.Env.Test.push_arg("--schema")
+        std.sys.Env.Test.push_arg("schema.json")
+        std.sys.Env.Test.push_arg("ok.json")
+        assert run() == 0
+    }
+}
+
+test "validate with schema rejects a mismatched instance" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.write("schema.json", std.bytes.of_str("{\"type\":\"object\",\"required\":[\"id\"]}"))?
+        std.sys.Fs.write("bad.json", std.bytes.of_str("{}"))?
+        std.sys.Env.Test.push_arg("validate")
+        std.sys.Env.Test.push_arg("--schema")
+        std.sys.Env.Test.push_arg("schema.json")
+        std.sys.Env.Test.push_arg("bad.json")
+        assert run() == 1
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("required")
+    }
+}
+
+test "lint of invalid OpenAPI exits 1 with file:line:col" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.write("bad.yaml", std.bytes.of_str("openapi: 3.0.3\ninfo:\n  title: t\n  version: 1\n"))?
+        std.sys.Env.Test.push_arg("lint")
+        std.sys.Env.Test.push_arg("bad.yaml")
+        assert run() == 1
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("bad.yaml:")
+        assert out.contains("paths")
+    }
+}
+
 test "missing file exits 1" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Random.Fixed } {
         std.sys.Env.Test.push_arg("lint")
         std.sys.Env.Test.push_arg("nope.yaml")
         assert run() == 1

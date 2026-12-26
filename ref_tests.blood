@@ -1,0 +1,250 @@
+namespace bloodspec.ref
+
+priv fn resolver_with(path: str, src: str) -> Resolver needs { std.sys.Random } fails { std.sys.IoError, bloodspec.load.LoadError } {
+    let r = Resolver.new()?
+    let loaded = bloodspec.load.load_bytes_with(path, src, bloodspec.load.default_options())?
+    let _ = r.add_doc(move loaded)
+    r
+}
+
+test "resolves local fragment pointer" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let r = resolver_with("api.yaml", "openapi: 3.0.3\ncomponents:\n  schemas:\n    Pet:\n      type: object\nx:\n  $$ref: '#/components/schemas/Pet'\n")?
+        let t = r.resolve(0, "#/components/schemas/Pet")?
+        let loaded = r.doc(t.doc)
+        assert (bloodspec.node.as_str(loaded.doc, bloodspec.node.get(loaded.doc, t.node, "type") ?? t.node) ?? "") == "object"
+    }
+}
+
+test "resolves hash root" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let r = resolver_with("api.yaml", "a: 1\n")?
+        let t = r.resolve(0, "#")?
+        let loaded = r.doc(t.doc)
+        assert bloodspec.node.get(loaded.doc, t.node, "a") is .Some(_)
+    }
+}
+
+test "rejects remote refs" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let r = resolver_with("api.yaml", "a: 1\n")?
+        let failed: bool = false
+        try {
+            let _ = r.resolve(0, "https://example.com/schema.json")?
+        } catch {
+            RefError.Remote { target } => {
+                failed = target == "https://example.com/schema.json"
+            },
+            RefError.InvalidPointer { .. } => {
+                failed = false
+            },
+            RefError.Unresolved { .. } => {
+                failed = false
+            },
+            RefError.Cycle { .. } => {
+                failed = false
+            },
+            RefError.Load { .. } => {
+                failed = false
+            },
+            RefError.Depth => {
+                failed = false
+            },
+            RefError.Expansion => {
+                failed = false
+            },
+        }
+        assert failed
+    }
+}
+
+test "unresolved local pointer" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let r = resolver_with("api.yaml", "a: 1\n")?
+        let failed: bool = false
+        try {
+            let _ = r.resolve(0, "#/missing")?
+        } catch {
+            RefError.Unresolved { .. } => {
+                failed = true
+            },
+            RefError.InvalidPointer { .. } => {
+                failed = false
+            },
+            RefError.Cycle { .. } => {
+                failed = false
+            },
+            RefError.Remote { .. } => {
+                failed = false
+            },
+            RefError.Load { .. } => {
+                failed = false
+            },
+            RefError.Depth => {
+                failed = false
+            },
+            RefError.Expansion => {
+                failed = false
+            },
+        }
+        assert failed
+    }
+}
+
+test "detects ref cycles" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let r = resolver_with("api.yaml", "a:\n  $$ref: '#/b'\nb:\n  $$ref: '#/a'\n")?
+        let start = r.resolve(0, "#/a")?
+        let failed: bool = false
+        try {
+            let _ = r.deref(start)?
+        } catch {
+            RefError.Cycle { .. } => {
+                failed = true
+            },
+            RefError.InvalidPointer { .. } => {
+                failed = false
+            },
+            RefError.Unresolved { .. } => {
+                failed = false
+            },
+            RefError.Remote { .. } => {
+                failed = false
+            },
+            RefError.Load { .. } => {
+                failed = false
+            },
+            RefError.Depth => {
+                failed = false
+            },
+            RefError.Expansion => {
+                failed = false
+            },
+        }
+        assert failed
+    }
+}
+
+test "loads relative file refs from MemFs" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("schemas")?
+        std.sys.Fs.write("schemas/pet.yaml", std.bytes.of_str("Pet:\n  type: object\n"))?
+        std.sys.Fs.write("openapi.yaml", std.bytes.of_str("openapi: 3.0.3\ninfo:\n  title: t\n  version: 1\npaths: {}\ncomponents:\n  schemas:\n    Pet:\n      $$ref: './schemas/pet.yaml#/Pet'\n"))?
+        let r = Resolver.new()?
+        let loaded = bloodspec.load.load_path("openapi.yaml")?
+        let idx = r.add_doc(move loaded)
+        let t = r.resolve(idx, "./schemas/pet.yaml#/Pet")?
+        let pet = r.doc(t.doc)
+        assert (bloodspec.node.as_str(pet.doc, bloodspec.node.get(pet.doc, t.node, "type") ?? t.node) ?? "") == "object"
+        let again = r.resolve(idx, "./schemas/pet.yaml#/Pet")?
+        assert again.doc == t.doc
+    }
+}
+
+test "missing external file is a load error" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.write("openapi.yaml", std.bytes.of_str("a: 1\n"))?
+        let r = Resolver.new()?
+        let loaded = bloodspec.load.load_path("openapi.yaml")?
+        let idx = r.add_doc(move loaded)
+        let failed: bool = false
+        try {
+            let _ = r.resolve(idx, "./nope.yaml")?
+        } catch {
+            RefError.Load { path, .. } => {
+                failed = path.contains("nope.yaml")
+            },
+            RefError.InvalidPointer { .. } => {
+                failed = false
+            },
+            RefError.Unresolved { .. } => {
+                failed = false
+            },
+            RefError.Cycle { .. } => {
+                failed = false
+            },
+            RefError.Remote { .. } => {
+                failed = false
+            },
+            RefError.Depth => {
+                failed = false
+            },
+            RefError.Expansion => {
+                failed = false
+            },
+        }
+        assert failed
+    }
+}
+
+test "depth budget stops long chains" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let r = Resolver.with_limits(1, 100)?
+        let loaded = bloodspec.load.load_bytes_with("c.yaml", "a:\n  $$ref: '#/b'\nb:\n  $$ref: '#/c'\nc:\n  type: string\n", bloodspec.load.default_options())?
+        let _ = r.add_doc(move loaded)
+        let start = r.resolve(0, "#/a")?
+        let failed: bool = false
+        try {
+            let _ = r.deref(start)?
+        } catch {
+            RefError.Depth => {
+                failed = true
+            },
+            RefError.Cycle { .. } => {
+                failed = false
+            },
+            RefError.InvalidPointer { .. } => {
+                failed = false
+            },
+            RefError.Unresolved { .. } => {
+                failed = false
+            },
+            RefError.Remote { .. } => {
+                failed = false
+            },
+            RefError.Load { .. } => {
+                failed = false
+            },
+            RefError.Expansion => {
+                failed = false
+            },
+        }
+        assert failed
+    }
+}
+
+test "expansion budget stops repeated resolution" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let r = Resolver.with_limits(64, 1)?
+        let loaded = bloodspec.load.load_bytes_with("c.yaml", "a:\n  type: string\n", bloodspec.load.default_options())?
+        let _ = r.add_doc(move loaded)
+        let _ = r.resolve(0, "#/a")?
+        let failed: bool = false
+        try {
+            let _ = r.resolve(0, "#/a")?
+        } catch {
+            RefError.Expansion => {
+                failed = true
+            },
+            RefError.Depth => {
+                failed = false
+            },
+            RefError.Cycle { .. } => {
+                failed = false
+            },
+            RefError.InvalidPointer { .. } => {
+                failed = false
+            },
+            RefError.Unresolved { .. } => {
+                failed = false
+            },
+            RefError.Remote { .. } => {
+                failed = false
+            },
+            RefError.Load { .. } => {
+                failed = false
+            },
+        }
+        assert failed
+    }
+}

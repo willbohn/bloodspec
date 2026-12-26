@@ -1,0 +1,824 @@
+/// JSON Schema Draft-04/07, OAS 3.0, and Draft 2020-12 schema and instance validation.
+namespace bloodspec.schema
+
+/// JSON Schema dialect used while validating.
+@derive(Copy, Eq) pub enum Dialect {
+    Draft04
+    Draft07
+    Draft202012
+    Oas30
+}
+
+/// Detects a dialect from a `$schema` URI, defaulting to Draft 2020-12.
+pub fn dialect_from_schema_uri(uri: str) -> Dialect {
+    if uri.contains("draft-04") || uri.contains("draft/4") {
+        .Draft04
+    } else if uri.contains("draft-07") || uri.contains("draft-7") || uri.contains("draft/7") {
+        .Draft07
+    } else if uri.contains("2020-12") || uri.contains("2019-09") {
+        .Draft202012
+    } else {
+        .Draft202012
+    }
+}
+
+/// Dialect for an OpenAPI version.
+pub fn dialect_for_oas(oas31: bool) -> Dialect {
+    if oas31 { .Draft202012 } else { .Oas30 }
+}
+
+/// Validates that `id` in `doc_idx` is a well-formed schema.
+pub fn validate_schema(mut resolver: bloodspec.ref.Resolver, doc_idx: u64, id: yaml.NodeId, dialect: Dialect, mut diags: Vec<bloodspec.diag.Diagnostic>) -> () needs { std.sys.Fs } {
+    resolver.reset_stack()
+    check_schema(mut resolver, doc_idx, id, dialect, mut diags, 0)
+}
+
+/// Validates `instance` against `schema`. Both nodes may live in different documents.
+pub fn validate_instance(mut resolver: bloodspec.ref.Resolver, schema_doc: u64, schema: yaml.NodeId, inst_doc: u64, instance: yaml.NodeId, dialect: Dialect, mut diags: Vec<bloodspec.diag.Diagnostic>) -> () needs { std.sys.Fs } {
+    resolver.reset_stack()
+    check_instance(mut resolver, schema_doc, schema, inst_doc, instance, dialect, mut diags, 0)
+}
+
+priv fn check_schema(mut resolver: bloodspec.ref.Resolver, doc_idx: u64, id: yaml.NodeId, dialect: Dialect, mut diags: Vec<bloodspec.diag.Diagnostic>, depth: u64) -> () needs { std.sys.Fs } {
+    if depth > bloodspec.ref.MAX_REF_DEPTH {
+        emit(resolver, doc_idx, id, "schema_depth", "schema nesting exceeded the depth budget", mut diags)
+        return
+    }
+    let loaded = resolver.doc(doc_idx)
+    let rid = bloodspec.node.resolved(loaded.doc, id)
+    if loaded.doc.kind(rid) is .Scalar {
+        if dialect is .Draft202012 {
+            if bloodspec.node.as_bool(loaded.doc, rid) is .Some(_) {
+                return
+            }
+        }
+        emit(resolver, doc_idx, id, "schema_type", "schema must be an object", mut diags)
+        return
+    }
+    if !(loaded.doc.kind(rid) is .Map) {
+        emit(resolver, doc_idx, id, "schema_type", "schema must be an object", mut diags)
+        return
+    }
+    if bloodspec.node.ref_of(loaded.doc, rid) is .Some(raw) {
+        follow_ref(mut resolver, doc_idx, rid, raw, mut diags)
+        if dialect is .Oas30 || dialect is .Draft04 || dialect is .Draft07 {
+            return
+        }
+    }
+    check_type_keyword(resolver, doc_idx, rid, dialect, mut diags)
+    check_numeric_schema(resolver, doc_idx, rid, mut diags)
+    check_nonneg(resolver, doc_idx, rid, "minLength", mut diags)
+    check_nonneg(resolver, doc_idx, rid, "maxLength", mut diags)
+    check_nonneg(resolver, doc_idx, rid, "minItems", mut diags)
+    check_nonneg(resolver, doc_idx, rid, "maxItems", mut diags)
+    check_nonneg(resolver, doc_idx, rid, "minProperties", mut diags)
+    check_nonneg(resolver, doc_idx, rid, "maxProperties", mut diags)
+    check_minmax_pair(resolver, doc_idx, rid, "minLength", "maxLength", mut diags)
+    check_minmax_pair(resolver, doc_idx, rid, "minItems", "maxItems", mut diags)
+    check_minmax_pair(resolver, doc_idx, rid, "minProperties", "maxProperties", mut diags)
+    check_pattern_schema(resolver, doc_idx, rid, mut diags)
+    check_required_schema(resolver, doc_idx, rid, mut diags)
+    check_enum_schema(resolver, doc_idx, rid, mut diags)
+    if dialect is .Oas30 {
+        if bloodspec.node.get(loaded.doc, rid, "nullable") is .Some(n) {
+            if bloodspec.node.as_bool(loaded.doc, n) is .None {
+                emit(resolver, doc_idx, n, "nullable", "nullable must be a boolean", mut diags)
+            }
+        }
+        check_discriminator(resolver, doc_idx, rid, mut diags)
+    }
+    if bloodspec.node.get(loaded.doc, rid, "properties") is .Some(props) {
+        if bloodspec.node.is_map(loaded.doc, props) {
+            for v in bloodspec.node.map_values(loaded.doc, props) {
+                check_schema(mut resolver, doc_idx, v, dialect, mut diags, depth + 1)
+            }
+        } else {
+            emit(resolver, doc_idx, props, "properties", "properties must be an object", mut diags)
+        }
+    }
+    if bloodspec.node.get(loaded.doc, rid, "patternProperties") is .Some(pp) {
+        if bloodspec.node.is_map(loaded.doc, pp) {
+            for k in bloodspec.node.map_keys(loaded.doc, pp) {
+                let pat = bloodspec.node.as_str(loaded.doc, k) ?? ""
+                if !pattern_compiles(pat) {
+                    emit(resolver, doc_idx, k, "pattern", "invalid regular expression in patternProperties", mut diags)
+                }
+            }
+            for v in bloodspec.node.map_values(loaded.doc, pp) {
+                check_schema(mut resolver, doc_idx, v, dialect, mut diags, depth + 1)
+            }
+        } else {
+            emit(resolver, doc_idx, pp, "patternProperties", "patternProperties must be an object", mut diags)
+        }
+    }
+    if bloodspec.node.get(loaded.doc, rid, "additionalProperties") is .Some(ap) {
+        if bloodspec.node.as_bool(loaded.doc, ap) is .None {
+            check_schema(mut resolver, doc_idx, ap, dialect, mut diags, depth + 1)
+        }
+    }
+    if bloodspec.node.get(loaded.doc, rid, "items") is .Some(items) {
+        if dialect is .Draft202012 {
+            check_schema(mut resolver, doc_idx, items, dialect, mut diags, depth + 1)
+        } else if bloodspec.node.is_seq(loaded.doc, items) {
+            for it in bloodspec.node.seq_items(loaded.doc, items) {
+                check_schema(mut resolver, doc_idx, it, dialect, mut diags, depth + 1)
+            }
+        } else {
+            check_schema(mut resolver, doc_idx, items, dialect, mut diags, depth + 1)
+        }
+    }
+    if dialect is .Draft202012 {
+        if bloodspec.node.get(loaded.doc, rid, "prefixItems") is .Some(pi) {
+            if bloodspec.node.is_seq(loaded.doc, pi) {
+                for it in bloodspec.node.seq_items(loaded.doc, pi) {
+                    check_schema(mut resolver, doc_idx, it, dialect, mut diags, depth + 1)
+                }
+            } else {
+                emit(resolver, doc_idx, pi, "prefixItems", "prefixItems must be an array", mut diags)
+            }
+        }
+    }
+    check_applicator_schema(mut resolver, doc_idx, rid, "allOf", dialect, mut diags, depth)
+    check_applicator_schema(mut resolver, doc_idx, rid, "anyOf", dialect, mut diags, depth)
+    check_applicator_schema(mut resolver, doc_idx, rid, "oneOf", dialect, mut diags, depth)
+    if bloodspec.node.get(loaded.doc, rid, "not") is .Some(n) {
+        check_schema(mut resolver, doc_idx, n, dialect, mut diags, depth + 1)
+    }
+}
+
+priv fn check_instance(mut resolver: bloodspec.ref.Resolver, schema_doc: u64, schema: yaml.NodeId, inst_doc: u64, instance: yaml.NodeId, dialect: Dialect, mut diags: Vec<bloodspec.diag.Diagnostic>, depth: u64) -> () needs { std.sys.Fs } {
+    if depth > bloodspec.ref.MAX_REF_DEPTH {
+        emit(resolver, inst_doc, instance, "instance_depth", "instance validation exceeded the depth budget", mut diags)
+        return
+    }
+    let sloaded = resolver.doc(schema_doc)
+    let iloaded = resolver.doc(inst_doc)
+    let sid = bloodspec.node.resolved(sloaded.doc, schema)
+    if sloaded.doc.kind(sid) is .Scalar {
+        if dialect is .Draft202012 {
+            if bloodspec.node.as_bool(sloaded.doc, sid) is .Some(ok) {
+                if !ok {
+                    emit(resolver, inst_doc, instance, "false_schema", "instance is rejected by false schema", mut diags)
+                }
+                return
+            }
+        }
+        emit(resolver, schema_doc, schema, "schema_type", "schema must be an object", mut diags)
+        return
+    }
+    if bloodspec.node.ref_of(sloaded.doc, sid) is .Some(raw) {
+        try {
+            let target = resolver.resolve(schema_doc, raw)?
+            let deref = resolver.deref(target)?
+            check_instance(mut resolver, deref.doc, deref.node, inst_doc, instance, dialect, mut diags, depth + 1)
+        } catch {
+            err => emit_ref(resolver, schema_doc, sid, err, mut diags),
+        }
+        if dialect is .Oas30 || dialect is .Draft04 {
+            return
+        }
+    }
+    if dialect is .Oas30 {
+        if bloodspec.node.get(sloaded.doc, sid, "nullable") is .Some(n) {
+            if (bloodspec.node.as_bool(sloaded.doc, n) ?? false) && bloodspec.node.is_null(iloaded.doc, instance) {
+                return
+            }
+        }
+    }
+    if dialect is .Draft202012 || dialect is .Oas30 {
+        if bloodspec.node.is_null(iloaded.doc, instance) && type_allows_null(sloaded.doc, sid, dialect) {
+            return
+        }
+    }
+    check_instance_type(resolver, schema_doc, sid, inst_doc, instance, dialect, mut diags)
+    check_instance_enum(resolver, schema_doc, sid, inst_doc, instance, mut diags)
+    check_instance_const(resolver, schema_doc, sid, inst_doc, instance, mut diags)
+    check_instance_number(resolver, schema_doc, sid, inst_doc, instance, mut diags)
+    check_instance_string(resolver, schema_doc, sid, inst_doc, instance, mut diags)
+    check_instance_array(mut resolver, schema_doc, sid, inst_doc, instance, dialect, mut diags, depth)
+    check_instance_object(mut resolver, schema_doc, sid, inst_doc, instance, dialect, mut diags, depth)
+    check_instance_applicators(mut resolver, schema_doc, sid, inst_doc, instance, dialect, mut diags, depth)
+}
+
+priv fn follow_ref(mut resolver: bloodspec.ref.Resolver, doc_idx: u64, id: yaml.NodeId, raw: str, mut diags: Vec<bloodspec.diag.Diagnostic>) -> () needs { std.sys.Fs } {
+    try {
+        let target = resolver.resolve(doc_idx, raw)?
+        let _ = resolver.deref(target)?
+    } catch {
+        err => emit_ref(resolver, doc_idx, id, err, mut diags),
+    }
+}
+
+priv fn check_type_keyword(resolver: bloodspec.ref.Resolver, doc_idx: u64, id: yaml.NodeId, dialect: Dialect, mut diags: Vec<bloodspec.diag.Diagnostic>) {
+    let loaded = resolver.doc(doc_idx)
+    if bloodspec.node.get(loaded.doc, id, "type") is .Some(t) {
+        if dialect is .Oas30 || dialect is .Draft04 {
+            if bloodspec.node.as_str(loaded.doc, t) is .Some(name) {
+                if !is_type_name(name, dialect) {
+                    emit(resolver, doc_idx, t, "schema_type", "invalid type '$name'", mut diags)
+                }
+            } else {
+                emit(resolver, doc_idx, t, "schema_type", "type must be a string", mut diags)
+            }
+        } else if bloodspec.node.as_str(loaded.doc, t) is .Some(name) {
+            if !is_type_name(name, dialect) {
+                emit(resolver, doc_idx, t, "schema_type", "invalid type '$name'", mut diags)
+            }
+        } else if bloodspec.node.is_seq(loaded.doc, t) {
+            if dialect is .Oas30 || dialect is .Draft04 {
+                emit(resolver, doc_idx, t, "schema_type", "type must be a string", mut diags)
+            } else {
+                for it in bloodspec.node.seq_items(loaded.doc, t) {
+                    if bloodspec.node.as_str(loaded.doc, it) is .Some(name) {
+                        if !is_type_name(name, dialect) {
+                            emit(resolver, doc_idx, it, "schema_type", "invalid type '$name'", mut diags)
+                        }
+                    } else {
+                        emit(resolver, doc_idx, it, "schema_type", "type array items must be strings", mut diags)
+                    }
+                }
+            }
+        } else {
+            emit(resolver, doc_idx, t, "schema_type", "type must be a string or array of strings", mut diags)
+        }
+    }
+}
+
+priv fn is_type_name(name: str, dialect: Dialect) -> bool {
+    if name == "string" || name == "number" || name == "integer" || name == "object" || name == "array" || name == "boolean" || name == "null" {
+        if name == "null" && (dialect is .Oas30 || dialect is .Draft04) {
+            false
+        } else {
+            true
+        }
+    } else {
+        false
+    }
+}
+
+priv fn type_allows_null(doc: yaml.Doc, schema: yaml.NodeId, dialect: Dialect) -> bool {
+    if dialect is .Oas30 {
+        if bloodspec.node.get(doc, schema, "nullable") is .Some(n) {
+            if bloodspec.node.as_bool(doc, n) ?? false {
+                return true
+            }
+        }
+    }
+    if bloodspec.node.get(doc, schema, "type") is .Some(t) {
+        if (bloodspec.node.as_str(doc, t) ?? "") == "null" {
+            true
+        } else if bloodspec.node.is_seq(doc, t) {
+            let found: bool = false
+            for it in bloodspec.node.seq_items(doc, t) {
+                if (bloodspec.node.as_str(doc, it) ?? "") == "null" {
+                    found = true
+                }
+            }
+            found
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+}
+
+priv fn check_numeric_schema(resolver: bloodspec.ref.Resolver, doc_idx: u64, id: yaml.NodeId, mut diags: Vec<bloodspec.diag.Diagnostic>) {
+    let loaded = resolver.doc(doc_idx)
+    if bloodspec.node.get(loaded.doc, id, "multipleOf") is .Some(m) {
+        if bloodspec.node.as_number(loaded.doc, m) is .Some(v) {
+            if v <= 0.0 {
+                emit(resolver, doc_idx, m, "multipleOf", "multipleOf must be greater than 0", mut diags)
+            }
+        } else {
+            emit(resolver, doc_idx, m, "multipleOf", "multipleOf must be a number", mut diags)
+        }
+    }
+    if bloodspec.node.get(loaded.doc, id, "minimum") is .Some(mn) {
+        if bloodspec.node.as_number(loaded.doc, mn) is .None {
+            emit(resolver, doc_idx, mn, "minimum", "minimum must be a number", mut diags)
+        }
+    }
+    if bloodspec.node.get(loaded.doc, id, "maximum") is .Some(mx) {
+        if bloodspec.node.as_number(loaded.doc, mx) is .None {
+            emit(resolver, doc_idx, mx, "maximum", "maximum must be a number", mut diags)
+        }
+    }
+    if bloodspec.node.get(loaded.doc, id, "minimum") is .Some(mn) {
+        if bloodspec.node.get(loaded.doc, id, "maximum") is .Some(mx) {
+            if bloodspec.node.as_number(loaded.doc, mn) is .Some(a) {
+                if bloodspec.node.as_number(loaded.doc, mx) is .Some(b) {
+                    if a > b {
+                        emit(resolver, doc_idx, mn, "minimum", "minimum must be <= maximum", mut diags)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn check_nonneg(resolver: bloodspec.ref.Resolver, doc_idx: u64, id: yaml.NodeId, key: str, mut diags: Vec<bloodspec.diag.Diagnostic>) {
+    let loaded = resolver.doc(doc_idx)
+    if bloodspec.node.get(loaded.doc, id, key) is .Some(v) {
+        if bloodspec.node.as_number(loaded.doc, v) is .Some(n) {
+            if n < 0.0 || !bloodspec.node.is_integer(loaded.doc, v) {
+                emit(resolver, doc_idx, v, key, "$key must be a non-negative integer", mut diags)
+            }
+        } else {
+            emit(resolver, doc_idx, v, key, "$key must be a non-negative integer", mut diags)
+        }
+    }
+}
+
+priv fn check_minmax_pair(resolver: bloodspec.ref.Resolver, doc_idx: u64, id: yaml.NodeId, lo: str, hi: str, mut diags: Vec<bloodspec.diag.Diagnostic>) {
+    let loaded = resolver.doc(doc_idx)
+    if bloodspec.node.get(loaded.doc, id, lo) is .Some(a) {
+        if bloodspec.node.get(loaded.doc, id, hi) is .Some(b) {
+            if bloodspec.node.as_number(loaded.doc, a) is .Some(x) {
+                if bloodspec.node.as_number(loaded.doc, b) is .Some(y) {
+                    if x > y {
+                        emit(resolver, doc_idx, a, lo, "$lo must be <= $hi", mut diags)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn check_pattern_schema(resolver: bloodspec.ref.Resolver, doc_idx: u64, id: yaml.NodeId, mut diags: Vec<bloodspec.diag.Diagnostic>) {
+    let loaded = resolver.doc(doc_idx)
+    if bloodspec.node.get(loaded.doc, id, "pattern") is .Some(p) {
+        if bloodspec.node.as_str(loaded.doc, p) is .Some(pat) {
+            if !pattern_compiles(pat) {
+                emit(resolver, doc_idx, p, "pattern", "invalid regular expression in pattern", mut diags)
+            }
+        } else {
+            emit(resolver, doc_idx, p, "pattern", "pattern must be a string", mut diags)
+        }
+    }
+}
+
+priv fn check_required_schema(resolver: bloodspec.ref.Resolver, doc_idx: u64, id: yaml.NodeId, mut diags: Vec<bloodspec.diag.Diagnostic>) {
+    let loaded = resolver.doc(doc_idx)
+    if bloodspec.node.get(loaded.doc, id, "required") is .Some(r) {
+        if bloodspec.node.is_seq(loaded.doc, r) {
+            for it in bloodspec.node.seq_items(loaded.doc, r) {
+                if bloodspec.node.as_str(loaded.doc, it) is .None {
+                    emit(resolver, doc_idx, it, "required", "required items must be strings", mut diags)
+                }
+            }
+        } else {
+            emit(resolver, doc_idx, r, "required", "required must be an array", mut diags)
+        }
+    }
+}
+
+priv fn check_enum_schema(resolver: bloodspec.ref.Resolver, doc_idx: u64, id: yaml.NodeId, mut diags: Vec<bloodspec.diag.Diagnostic>) {
+    let loaded = resolver.doc(doc_idx)
+    if bloodspec.node.get(loaded.doc, id, "enum") is .Some(e) {
+        if !bloodspec.node.is_seq(loaded.doc, e) {
+            emit(resolver, doc_idx, e, "enum", "enum must be an array", mut diags)
+        }
+    }
+}
+
+priv fn check_discriminator(resolver: bloodspec.ref.Resolver, doc_idx: u64, id: yaml.NodeId, mut diags: Vec<bloodspec.diag.Diagnostic>) {
+    let loaded = resolver.doc(doc_idx)
+    if bloodspec.node.get(loaded.doc, id, "discriminator") is .Some(d) {
+        if bloodspec.node.is_map(loaded.doc, d) {
+            if bloodspec.node.get(loaded.doc, d, "propertyName") is .Some(p) {
+                if bloodspec.node.as_str(loaded.doc, p) is .None {
+                    emit(resolver, doc_idx, p, "discriminator", "discriminator.propertyName must be a string", mut diags)
+                }
+            } else {
+                emit(resolver, doc_idx, d, "discriminator", "discriminator.propertyName is required", mut diags)
+            }
+            if bloodspec.node.get(loaded.doc, d, "mapping") is .Some(m) {
+                if !bloodspec.node.is_map(loaded.doc, m) {
+                    emit(resolver, doc_idx, m, "discriminator", "discriminator.mapping must be an object", mut diags)
+                }
+            }
+        } else {
+            emit(resolver, doc_idx, d, "discriminator", "discriminator must be an object", mut diags)
+        }
+    }
+}
+
+priv fn check_applicator_schema(mut resolver: bloodspec.ref.Resolver, doc_idx: u64, id: yaml.NodeId, key: str, dialect: Dialect, mut diags: Vec<bloodspec.diag.Diagnostic>, depth: u64) -> () needs { std.sys.Fs } {
+    let loaded = resolver.doc(doc_idx)
+    if bloodspec.node.get(loaded.doc, id, key) is .Some(v) {
+        if bloodspec.node.is_seq(loaded.doc, v) {
+            if bloodspec.node.seq_items(loaded.doc, v).is_empty() {
+                emit(resolver, doc_idx, v, key, "$key must not be empty", mut diags)
+            }
+            for it in bloodspec.node.seq_items(loaded.doc, v) {
+                check_schema(mut resolver, doc_idx, it, dialect, mut diags, depth + 1)
+            }
+        } else {
+            emit(resolver, doc_idx, v, key, "$key must be an array", mut diags)
+        }
+    }
+}
+
+priv fn check_instance_type(resolver: bloodspec.ref.Resolver, schema_doc: u64, schema: yaml.NodeId, inst_doc: u64, instance: yaml.NodeId, dialect: Dialect, mut diags: Vec<bloodspec.diag.Diagnostic>) {
+    let sloaded = resolver.doc(schema_doc)
+    let iloaded = resolver.doc(inst_doc)
+    if bloodspec.node.get(sloaded.doc, schema, "type") is .Some(t) {
+        let actual = bloodspec.node.json_type(iloaded.doc, instance)
+        let ok: bool = false
+        if bloodspec.node.as_str(sloaded.doc, t) is .Some(name) {
+            ok = type_matches(name, actual)
+        } else if bloodspec.node.is_seq(sloaded.doc, t) {
+            for it in bloodspec.node.seq_items(sloaded.doc, t) {
+                if type_matches(bloodspec.node.as_str(sloaded.doc, it) ?? "", actual) {
+                    ok = true
+                }
+            }
+        }
+        if dialect is .Oas30 && actual == "null" {
+            if bloodspec.node.get(sloaded.doc, schema, "nullable") is .Some(n) {
+                if bloodspec.node.as_bool(sloaded.doc, n) ?? false {
+                    ok = true
+                }
+            }
+        }
+        if !ok {
+            emit(resolver, inst_doc, instance, "type", "expected type does not match instance", mut diags)
+        }
+    }
+}
+
+priv fn type_matches(name: str, actual: str) -> bool {
+    if name == actual {
+        true
+    } else if name == "number" && actual == "integer" {
+        true
+    } else {
+        false
+    }
+}
+
+priv fn check_instance_enum(resolver: bloodspec.ref.Resolver, schema_doc: u64, schema: yaml.NodeId, inst_doc: u64, instance: yaml.NodeId, mut diags: Vec<bloodspec.diag.Diagnostic>) {
+    let sloaded = resolver.doc(schema_doc)
+    let iloaded = resolver.doc(inst_doc)
+    if bloodspec.node.get(sloaded.doc, schema, "enum") is .Some(e) {
+        if bloodspec.node.is_seq(sloaded.doc, e) {
+            let found: bool = false
+            for it in bloodspec.node.seq_items(sloaded.doc, e) {
+                if bloodspec.node.equal(sloaded.doc, it, iloaded.doc, instance) {
+                    found = true
+                }
+            }
+            if !found {
+                emit(resolver, inst_doc, instance, "enum", "instance is not one of the enum values", mut diags)
+            }
+        }
+    }
+}
+
+priv fn check_instance_const(resolver: bloodspec.ref.Resolver, schema_doc: u64, schema: yaml.NodeId, inst_doc: u64, instance: yaml.NodeId, mut diags: Vec<bloodspec.diag.Diagnostic>) {
+    let sloaded = resolver.doc(schema_doc)
+    let iloaded = resolver.doc(inst_doc)
+    if bloodspec.node.get(sloaded.doc, schema, "const") is .Some(c) {
+        if !bloodspec.node.equal(sloaded.doc, c, iloaded.doc, instance) {
+            emit(resolver, inst_doc, instance, "const", "instance does not match const", mut diags)
+        }
+    }
+}
+
+priv fn check_instance_number(resolver: bloodspec.ref.Resolver, schema_doc: u64, schema: yaml.NodeId, inst_doc: u64, instance: yaml.NodeId, mut diags: Vec<bloodspec.diag.Diagnostic>) {
+    let sloaded = resolver.doc(schema_doc)
+    let iloaded = resolver.doc(inst_doc)
+    if bloodspec.node.as_number(iloaded.doc, instance) is .Some(n) {
+        if bloodspec.node.get(sloaded.doc, schema, "minimum") is .Some(mn) {
+            if bloodspec.node.as_number(sloaded.doc, mn) is .Some(v) {
+                if n < v {
+                    emit(resolver, inst_doc, instance, "minimum", "instance is less than minimum", mut diags)
+                }
+            }
+        }
+        if bloodspec.node.get(sloaded.doc, schema, "maximum") is .Some(mx) {
+            if bloodspec.node.as_number(sloaded.doc, mx) is .Some(v) {
+                if n > v {
+                    emit(resolver, inst_doc, instance, "maximum", "instance is greater than maximum", mut diags)
+                }
+            }
+        }
+        if bloodspec.node.get(sloaded.doc, schema, "exclusiveMinimum") is .Some(mn) {
+            if bloodspec.node.as_number(sloaded.doc, mn) is .Some(v) {
+                if n <= v {
+                    emit(resolver, inst_doc, instance, "exclusiveMinimum", "instance is not greater than exclusiveMinimum", mut diags)
+                }
+            } else if (bloodspec.node.as_bool(sloaded.doc, mn) ?? false) {
+                if bloodspec.node.get(sloaded.doc, schema, "minimum") is .Some(m) {
+                    if bloodspec.node.as_number(sloaded.doc, m) is .Some(v) {
+                        if n <= v {
+                            emit(resolver, inst_doc, instance, "exclusiveMinimum", "instance is not greater than minimum", mut diags)
+                        }
+                    }
+                }
+            }
+        }
+        if bloodspec.node.get(sloaded.doc, schema, "exclusiveMaximum") is .Some(mx) {
+            if bloodspec.node.as_number(sloaded.doc, mx) is .Some(v) {
+                if n >= v {
+                    emit(resolver, inst_doc, instance, "exclusiveMaximum", "instance is not less than exclusiveMaximum", mut diags)
+                }
+            } else if (bloodspec.node.as_bool(sloaded.doc, mx) ?? false) {
+                if bloodspec.node.get(sloaded.doc, schema, "maximum") is .Some(m) {
+                    if bloodspec.node.as_number(sloaded.doc, m) is .Some(v) {
+                        if n >= v {
+                            emit(resolver, inst_doc, instance, "exclusiveMaximum", "instance is not less than maximum", mut diags)
+                        }
+                    }
+                }
+            }
+        }
+        if bloodspec.node.get(sloaded.doc, schema, "multipleOf") is .Some(m) {
+            if bloodspec.node.as_number(sloaded.doc, m) is .Some(v) {
+                if v > 0.0 && !is_multiple(n, v) {
+                    emit(resolver, inst_doc, instance, "multipleOf", "instance is not a multiple of multipleOf", mut diags)
+                }
+            }
+        }
+    }
+}
+
+priv fn is_multiple(n: f64, m: f64) -> bool {
+    let q: f64 = n / m
+    let r: f64 = q - q.to_i64().to_f64()
+    let ar: f64 = if r < 0.0 { -r } else { r }
+    ar < 0.000000001 || ar > 0.999999999
+}
+
+priv fn check_instance_string(resolver: bloodspec.ref.Resolver, schema_doc: u64, schema: yaml.NodeId, inst_doc: u64, instance: yaml.NodeId, mut diags: Vec<bloodspec.diag.Diagnostic>) {
+    let sloaded = resolver.doc(schema_doc)
+    let iloaded = resolver.doc(inst_doc)
+    if bloodspec.node.json_type(iloaded.doc, instance) == "string" {
+        let text = bloodspec.node.as_str(iloaded.doc, instance) ?? ""
+        let len: u64 = scalar_len(text)
+        if bloodspec.node.get(sloaded.doc, schema, "minLength") is .Some(mn) {
+            if bloodspec.node.as_number(sloaded.doc, mn) is .Some(v) {
+                if len.to_f64() < v {
+                    emit(resolver, inst_doc, instance, "minLength", "string is shorter than minLength", mut diags)
+                }
+            }
+        }
+        if bloodspec.node.get(sloaded.doc, schema, "maxLength") is .Some(mx) {
+            if bloodspec.node.as_number(sloaded.doc, mx) is .Some(v) {
+                if len.to_f64() > v {
+                    emit(resolver, inst_doc, instance, "maxLength", "string is longer than maxLength", mut diags)
+                }
+            }
+        }
+        if bloodspec.node.get(sloaded.doc, schema, "pattern") is .Some(p) {
+            if bloodspec.node.as_str(sloaded.doc, p) is .Some(pat) {
+                if !pattern_search(pat, text) {
+                    emit(resolver, inst_doc, instance, "pattern", "string does not match pattern", mut diags)
+                }
+            }
+        }
+    }
+}
+
+priv fn scalar_len(text: str) -> u64 {
+    let n: u64 = 0
+    for _ in text.chars() {
+        n += 1
+    }
+    n
+}
+
+priv fn check_instance_array(mut resolver: bloodspec.ref.Resolver, schema_doc: u64, schema: yaml.NodeId, inst_doc: u64, instance: yaml.NodeId, dialect: Dialect, mut diags: Vec<bloodspec.diag.Diagnostic>, depth: u64) -> () needs { std.sys.Fs } {
+    let sloaded = resolver.doc(schema_doc)
+    let iloaded = resolver.doc(inst_doc)
+    if bloodspec.node.is_seq(iloaded.doc, instance) {
+        let items = bloodspec.node.seq_items(iloaded.doc, instance)
+        let len: u64 = items.len()
+        if bloodspec.node.get(sloaded.doc, schema, "minItems") is .Some(mn) {
+            if bloodspec.node.as_number(sloaded.doc, mn) is .Some(v) {
+                if len.to_f64() < v {
+                    emit(resolver, inst_doc, instance, "minItems", "array is shorter than minItems", mut diags)
+                }
+            }
+        }
+        if bloodspec.node.get(sloaded.doc, schema, "maxItems") is .Some(mx) {
+            if bloodspec.node.as_number(sloaded.doc, mx) is .Some(v) {
+                if len.to_f64() > v {
+                    emit(resolver, inst_doc, instance, "maxItems", "array is longer than maxItems", mut diags)
+                }
+            }
+        }
+        if bloodspec.node.get(sloaded.doc, schema, "uniqueItems") is .Some(u) {
+            if bloodspec.node.as_bool(sloaded.doc, u) ?? false {
+                if !unique_items(iloaded.doc, items) {
+                    emit(resolver, inst_doc, instance, "uniqueItems", "array items are not unique", mut diags)
+                }
+            }
+        }
+        if dialect is .Draft202012 {
+            let prefix_n: u64 = 0
+            if bloodspec.node.get(sloaded.doc, schema, "prefixItems") is .Some(pi) {
+                let prefs = bloodspec.node.seq_items(sloaded.doc, pi)
+                prefix_n = prefs.len()
+                let n: u64 = if items.len() < prefs.len() { items.len() } else { prefs.len() }
+                for i in 0..n {
+                    check_instance(mut resolver, schema_doc, prefs[i], inst_doc, items[i], dialect, mut diags, depth + 1)
+                }
+            }
+            if bloodspec.node.get(sloaded.doc, schema, "items") is .Some(it) {
+                for i in prefix_n..items.len() {
+                    check_instance(mut resolver, schema_doc, it, inst_doc, items[i], dialect, mut diags, depth + 1)
+                }
+            }
+        } else if bloodspec.node.get(sloaded.doc, schema, "items") is .Some(it) {
+            if bloodspec.node.is_seq(sloaded.doc, it) {
+                let prefs = bloodspec.node.seq_items(sloaded.doc, it)
+                let n: u64 = if items.len() < prefs.len() { items.len() } else { prefs.len() }
+                for i in 0..n {
+                    check_instance(mut resolver, schema_doc, prefs[i], inst_doc, items[i], dialect, mut diags, depth + 1)
+                }
+                if bloodspec.node.get(sloaded.doc, schema, "additionalItems") is .Some(ai) {
+                    if bloodspec.node.as_bool(sloaded.doc, ai) is .Some(ok) {
+                        if !ok && items.len() > prefs.len() {
+                            emit(resolver, inst_doc, instance, "additionalItems", "additional array items are not allowed", mut diags)
+                        }
+                    } else {
+                        for i in prefs.len()..items.len() {
+                            check_instance(mut resolver, schema_doc, ai, inst_doc, items[i], dialect, mut diags, depth + 1)
+                        }
+                    }
+                }
+            } else {
+                for item in items {
+                    check_instance(mut resolver, schema_doc, it, inst_doc, item, dialect, mut diags, depth + 1)
+                }
+            }
+        }
+    }
+}
+
+priv fn unique_items(doc: yaml.Doc, items: Vec<yaml.NodeId>) -> bool {
+    let ok: bool = true
+    for i in 0..items.len() {
+        for j in (i + 1)..items.len() {
+            if bloodspec.node.equal(doc, items[i], doc, items[j]) {
+                ok = false
+            }
+        }
+    }
+    ok
+}
+
+priv fn check_instance_object(mut resolver: bloodspec.ref.Resolver, schema_doc: u64, schema: yaml.NodeId, inst_doc: u64, instance: yaml.NodeId, dialect: Dialect, mut diags: Vec<bloodspec.diag.Diagnostic>, depth: u64) -> () needs { std.sys.Fs } {
+    let sloaded = resolver.doc(schema_doc)
+    let iloaded = resolver.doc(inst_doc)
+    if bloodspec.node.is_map(iloaded.doc, instance) {
+        let keys = bloodspec.node.map_keys(iloaded.doc, instance)
+        let len: u64 = keys.len()
+        if bloodspec.node.get(sloaded.doc, schema, "minProperties") is .Some(mn) {
+            if bloodspec.node.as_number(sloaded.doc, mn) is .Some(v) {
+                if len.to_f64() < v {
+                    emit(resolver, inst_doc, instance, "minProperties", "object has fewer properties than minProperties", mut diags)
+                }
+            }
+        }
+        if bloodspec.node.get(sloaded.doc, schema, "maxProperties") is .Some(mx) {
+            if bloodspec.node.as_number(sloaded.doc, mx) is .Some(v) {
+                if len.to_f64() > v {
+                    emit(resolver, inst_doc, instance, "maxProperties", "object has more properties than maxProperties", mut diags)
+                }
+            }
+        }
+        if bloodspec.node.get(sloaded.doc, schema, "required") is .Some(req) {
+            for it in bloodspec.node.seq_items(sloaded.doc, req) {
+                let name = bloodspec.node.as_str(sloaded.doc, it) ?? ""
+                if bloodspec.node.get(iloaded.doc, instance, name) is .None {
+                    emit(resolver, inst_doc, instance, "required", "missing required property '$name'", mut diags)
+                }
+            }
+        }
+        for k in keys {
+            let name = bloodspec.node.as_str(iloaded.doc, k) ?? ""
+            if bloodspec.node.get(iloaded.doc, instance, name) is .Some(val) {
+                let matched: bool = false
+                if bloodspec.node.get(sloaded.doc, schema, "properties") is .Some(props) {
+                    if bloodspec.node.get(sloaded.doc, props, name) is .Some(ps) {
+                        matched = true
+                        check_instance(mut resolver, schema_doc, ps, inst_doc, val, dialect, mut diags, depth + 1)
+                    }
+                }
+                if bloodspec.node.get(sloaded.doc, schema, "patternProperties") is .Some(pp) {
+                    for pk in bloodspec.node.map_keys(sloaded.doc, pp) {
+                        let pat = bloodspec.node.as_str(sloaded.doc, pk) ?? ""
+                        if pattern_search(pat, name) {
+                            matched = true
+                            if bloodspec.node.get(sloaded.doc, pp, pat) is .Some(ps) {
+                                check_instance(mut resolver, schema_doc, ps, inst_doc, val, dialect, mut diags, depth + 1)
+                            }
+                        }
+                    }
+                }
+                if !matched {
+                    if bloodspec.node.get(sloaded.doc, schema, "additionalProperties") is .Some(ap) {
+                        if bloodspec.node.as_bool(sloaded.doc, ap) is .Some(ok) {
+                            if !ok {
+                                emit(resolver, inst_doc, k, "additionalProperties", "additional property '$name' is not allowed", mut diags)
+                            }
+                        } else {
+                            check_instance(mut resolver, schema_doc, ap, inst_doc, val, dialect, mut diags, depth + 1)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn check_instance_applicators(mut resolver: bloodspec.ref.Resolver, schema_doc: u64, schema: yaml.NodeId, inst_doc: u64, instance: yaml.NodeId, dialect: Dialect, mut diags: Vec<bloodspec.diag.Diagnostic>, depth: u64) -> () needs { std.sys.Fs } {
+    let sloaded = resolver.doc(schema_doc)
+    if bloodspec.node.get(sloaded.doc, schema, "allOf") is .Some(v) {
+        for it in bloodspec.node.seq_items(sloaded.doc, v) {
+            check_instance(mut resolver, schema_doc, it, inst_doc, instance, dialect, mut diags, depth + 1)
+        }
+    }
+    if bloodspec.node.get(sloaded.doc, schema, "anyOf") is .Some(v) {
+        if !any_matches(mut resolver, schema_doc, v, inst_doc, instance, dialect, depth) {
+            emit(resolver, inst_doc, instance, "anyOf", "instance does not match any anyOf schema", mut diags)
+        }
+    }
+    if bloodspec.node.get(sloaded.doc, schema, "oneOf") is .Some(v) {
+        let n = count_matches(mut resolver, schema_doc, v, inst_doc, instance, dialect, depth)
+        if n != 1 {
+            emit(resolver, inst_doc, instance, "oneOf", "instance must match exactly one oneOf schema", mut diags)
+        }
+    }
+    if bloodspec.node.get(sloaded.doc, schema, "not") is .Some(n) {
+        if sub_ok(mut resolver, schema_doc, n, inst_doc, instance, dialect, depth) {
+            emit(resolver, inst_doc, instance, "not", "instance matches a forbidden schema", mut diags)
+        }
+    }
+}
+
+priv fn any_matches(mut resolver: bloodspec.ref.Resolver, schema_doc: u64, list: yaml.NodeId, inst_doc: u64, instance: yaml.NodeId, dialect: Dialect, depth: u64) -> bool needs { std.sys.Fs } {
+    let sloaded = resolver.doc(schema_doc)
+    let found: bool = false
+    for it in bloodspec.node.seq_items(sloaded.doc, list) {
+        if sub_ok(mut resolver, schema_doc, it, inst_doc, instance, dialect, depth) {
+            found = true
+        }
+    }
+    found
+}
+
+priv fn count_matches(mut resolver: bloodspec.ref.Resolver, schema_doc: u64, list: yaml.NodeId, inst_doc: u64, instance: yaml.NodeId, dialect: Dialect, depth: u64) -> u64 needs { std.sys.Fs } {
+    let sloaded = resolver.doc(schema_doc)
+    let n: u64 = 0
+    for it in bloodspec.node.seq_items(sloaded.doc, list) {
+        if sub_ok(mut resolver, schema_doc, it, inst_doc, instance, dialect, depth) {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn sub_ok(mut resolver: bloodspec.ref.Resolver, schema_doc: u64, schema: yaml.NodeId, inst_doc: u64, instance: yaml.NodeId, dialect: Dialect, depth: u64) -> bool needs { std.sys.Fs } {
+    let tmp: Vec<bloodspec.diag.Diagnostic> = []
+    check_instance(mut resolver, schema_doc, schema, inst_doc, instance, dialect, mut tmp, depth + 1)
+    tmp.is_empty()
+}
+
+priv fn pattern_compiles(pat: str) -> bool {
+    try {
+        let _ = regex.Matcher.compile(pat, regex.CompileOptions { budget: .Runtime })?
+        true
+    } catch {
+        regex.Refused { .. } => false,
+    }
+}
+
+priv fn pattern_search(pat: str, text: str) -> bool {
+    try {
+        let m = regex.Matcher.compile(pat, regex.CompileOptions { budget: .Runtime })?
+        m.captures(text) is .Some(_)
+    } catch {
+        regex.Refused { .. } => false,
+    }
+}
+
+priv fn emit(resolver: bloodspec.ref.Resolver, doc_idx: u64, id: yaml.NodeId, code: str, message: str, mut diags: Vec<bloodspec.diag.Diagnostic>) {
+    let loaded = resolver.doc(doc_idx)
+    let loc = bloodspec.node.loc_of(loaded, resolver.offsets[doc_idx].clone(), id)
+    diags.push(bloodspec.diag.Diagnostic {
+        path: loaded.path.clone(),
+        line: loc.line,
+        col: loc.col,
+        code: code.clone(),
+        message: message.clone(),
+    })
+}
+
+priv fn emit_ref(resolver: bloodspec.ref.Resolver, doc_idx: u64, id: yaml.NodeId, err: bloodspec.ref.RefError, mut diags: Vec<bloodspec.diag.Diagnostic>) {
+    let span_id = bloodspec.node.ref_node(resolver.doc(doc_idx).doc, id) ?? id
+    emit(resolver, doc_idx, span_id, err.code(), err.message(), mut diags)
+}

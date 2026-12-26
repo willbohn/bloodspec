@@ -1,0 +1,278 @@
+/// YAML/JSON node helpers, resolved kinds, and source locations.
+namespace bloodspec.node
+
+/// Resolves aliases; returns `id` when the node is not an alias or cannot be resolved.
+pub fn resolved(doc: yaml.Doc, id: yaml.NodeId) -> yaml.NodeId {
+    doc.resolve(id) ?? id
+}
+
+/// Kind of `id` after alias resolution.
+pub fn kind(doc: yaml.Doc, id: yaml.NodeId) -> yaml.NodeKind {
+    doc.kind(resolved(doc, id))
+}
+
+/// Decoded scalar text of `id` after alias resolution.
+pub fn as_str(doc: yaml.Doc, id: yaml.NodeId) -> Option<str> {
+    doc.as_str(resolved(doc, id))
+}
+
+/// Mapping value for scalar `key`, or `.None`.
+pub fn get(doc: yaml.Doc, id: yaml.NodeId, key: str) -> Option<yaml.NodeId> {
+    doc.get(resolved(doc, id), key)
+}
+
+/// `true` when `id` is a mapping after alias resolution.
+pub fn is_map(doc: yaml.Doc, id: yaml.NodeId) -> bool {
+    kind(doc, id) is .Map
+}
+
+/// `true` when `id` is a sequence after alias resolution.
+pub fn is_seq(doc: yaml.Doc, id: yaml.NodeId) -> bool {
+    kind(doc, id) is .Seq
+}
+
+/// `true` when `id` is a scalar after alias resolution.
+pub fn is_scalar(doc: yaml.Doc, id: yaml.NodeId) -> bool {
+    kind(doc, id) is .Scalar
+}
+
+/// Boolean value of `id`, if it resolves as a Core Schema bool.
+pub fn as_bool(doc: yaml.Doc, id: yaml.NodeId) -> Option<bool> {
+    doc.as_bool(resolved(doc, id))
+}
+
+/// `true` when `id` resolves as Core Schema null.
+pub fn is_null(doc: yaml.Doc, id: yaml.NodeId) -> bool {
+    doc.is_null(resolved(doc, id))
+}
+
+/// Numeric value of `id` as `f64`, accepting integers and floats.
+pub fn as_number(doc: yaml.Doc, id: yaml.NodeId) -> Option<f64> {
+    let rid = resolved(doc, id)
+    if doc.as_i64(rid) is .Some(n) {
+        .Some(n.to_f64())
+    } else if doc.as_u64(rid) is .Some(n) {
+        .Some(n.to_f64())
+    } else {
+        doc.as_f64(rid)
+    }
+}
+
+/// `true` when `id` is an integer with no fractional part.
+pub fn is_integer(doc: yaml.Doc, id: yaml.NodeId) -> bool {
+    let rid = resolved(doc, id)
+    if doc.as_i64(rid) is .Some(_) {
+        true
+    } else if doc.as_u64(rid) is .Some(_) {
+        true
+    } else if doc.as_f64(rid) is .Some(n) {
+        n == n.to_i64().to_f64() && n >= -9223372036854775808.0 && n <= 9223372036854775807.0
+    } else {
+        false
+    }
+}
+
+/// JSON Schema type name of `id`: null, boolean, integer, number, string, array, object.
+pub fn json_type(doc: yaml.Doc, id: yaml.NodeId) -> str {
+    let rid = resolved(doc, id)
+    match doc.kind(rid) {
+        .Map => "object",
+        .Seq => "array",
+        .Doc => "object",
+        .Alias => "null",
+        .Scalar => {
+            if doc.is_null(rid) {
+                "null"
+            } else if doc.as_bool(rid) is .Some(_) {
+                "boolean"
+            } else if is_integer(doc, rid) {
+                "integer"
+            } else if doc.as_f64(rid) is .Some(_) {
+                "number"
+            } else {
+                "string"
+            }
+        },
+    }
+}
+
+/// Mapping keys of `id` in document order.
+pub fn map_keys(doc: yaml.Doc, id: yaml.NodeId) -> Vec<yaml.NodeId> {
+    let rid = resolved(doc, id)
+    let keys: Vec<yaml.NodeId> = []
+    if doc.kind(rid) is .Map {
+        let n: u64 = doc.child_count(rid)
+        let i: u64 = 0
+        while i < n {
+            if doc.at(rid, i) is .Some(k) {
+                keys.push(k)
+            }
+            i += 2
+        }
+    }
+    keys
+}
+
+/// Mapping values of `id` in document order.
+pub fn map_values(doc: yaml.Doc, id: yaml.NodeId) -> Vec<yaml.NodeId> {
+    let rid = resolved(doc, id)
+    let vals: Vec<yaml.NodeId> = []
+    if doc.kind(rid) is .Map {
+        let n: u64 = doc.child_count(rid)
+        let i: u64 = 1
+        while i < n {
+            if doc.at(rid, i) is .Some(v) {
+                vals.push(v)
+            }
+            i += 2
+        }
+    }
+    vals
+}
+
+/// Sequence items of `id` in document order.
+pub fn seq_items(doc: yaml.Doc, id: yaml.NodeId) -> Vec<yaml.NodeId> {
+    let rid = resolved(doc, id)
+    let items: Vec<yaml.NodeId> = []
+    if doc.kind(rid) is .Seq {
+        let n: u64 = doc.child_count(rid)
+        for i in 0..n {
+            if doc.at(rid, i) is .Some(c) {
+                items.push(c)
+            }
+        }
+    }
+    items
+}
+
+/// `$ref` string on mapping `id`, if present.
+pub fn ref_of(doc: yaml.Doc, id: yaml.NodeId) -> Option<str> {
+    if get(doc, id, "$$ref") is .Some(v) {
+        as_str(doc, v)
+    } else {
+        .None
+    }
+}
+
+/// Node id of the `$ref` value, if present.
+pub fn ref_node(doc: yaml.Doc, id: yaml.NodeId) -> Option<yaml.NodeId> {
+    get(doc, id, "$$ref")
+}
+
+/// Byte offsets for every tape node, indexed by `NodeId.idx`.
+pub fn index_offsets(loaded: bloodspec.load.LoadedDoc) -> Vec<u64> {
+    let n: u64 = loaded.doc.node_count()
+    let offsets: Vec<u64> = Vec.filled(n, 0)
+    let cursor: u64 = 0
+    for i in 0..n {
+        let id = yaml.NodeId { idx: i.to_u32() }
+        let k = loaded.doc.kind(id)
+        if k is .Scalar || k is .Alias {
+            let text = loaded.doc.as_str(id) ?? ""
+            let found = locate_scalar(loaded.source, text, cursor)
+            offsets[i] = found
+            if found + 1 > cursor {
+                cursor = found + 1
+            }
+        } else if loaded.doc.first_child(id) is .Some(child) {
+            offsets[i] = offsets[child.idx.to_u64()]
+        } else {
+            offsets[i] = cursor
+        }
+    }
+    // Second pass: containers take the first child offset.
+    let j: u64 = n
+    while j > 0 {
+        j -= 1
+        let id = yaml.NodeId { idx: j.to_u32() }
+        let k = loaded.doc.kind(id)
+        if k is .Map || k is .Seq || k is .Doc {
+            if loaded.doc.first_child(id) is .Some(child) {
+                offsets[j] = offsets[child.idx.to_u64()]
+            }
+        }
+    }
+    offsets
+}
+
+/// 1-based location of `id` in `loaded`.
+pub fn loc_of(loaded: bloodspec.load.LoadedDoc, offsets: Vec<u64>, id: yaml.NodeId) -> bloodspec.span.Loc {
+    let idx: u64 = id.idx.to_u64()
+    let off: u64 = if idx < offsets.len() { offsets[idx] } else { 0 }
+    loaded.index.loc(loaded.source, off)
+}
+
+priv fn locate_scalar(source: str, text: str, from: u64) -> u64 {
+    if text.is_empty() {
+        from
+    } else if (try std.text.find_from(source, text, from)) is .Ok(at) {
+        at
+    } else if (try std.text.find(source, text)) is .Ok(at) {
+        at
+    } else {
+        from
+    }
+}
+
+/// Structural equality of two resolved YAML/JSON nodes (JSON Schema instance equality).
+pub fn equal(a_doc: yaml.Doc, a: yaml.NodeId, b_doc: yaml.Doc, b: yaml.NodeId) -> bool {
+    let ta = json_type(a_doc, a)
+    let tb = json_type(b_doc, b)
+    if ta == "integer" || ta == "number" {
+        if tb != "integer" && tb != "number" {
+            false
+        } else {
+            (as_number(a_doc, a) ?? 0.0) == (as_number(b_doc, b) ?? 1.0)
+        }
+    } else if ta != tb {
+        false
+    } else if ta == "null" {
+        true
+    } else if ta == "boolean" {
+        (as_bool(a_doc, a) ?? false) == (as_bool(b_doc, b) ?? true)
+    } else if ta == "string" {
+        match (as_str(a_doc, a), as_str(b_doc, b)) {
+            (.Some(sa), .Some(sb)) => sa == sb,
+            (.None, .None) => true,
+            (.Some(_), .None) => false,
+            (.None, .Some(_)) => false,
+        }
+    } else if ta == "array" {
+        let ai = seq_items(a_doc, a)
+        let bi = seq_items(b_doc, b)
+        if ai.len() != bi.len() {
+            false
+        } else {
+            let ok: bool = true
+            for i in 0..ai.len() {
+                if !equal(a_doc, ai[i], b_doc, bi[i]) {
+                    ok = false
+                }
+            }
+            ok
+        }
+    } else {
+        let ak = map_keys(a_doc, a)
+        let bk = map_keys(b_doc, b)
+        if ak.len() != bk.len() {
+            false
+        } else {
+            let ok: bool = true
+            for i in 0..ak.len() {
+                let key = as_str(a_doc, ak[i]) ?? ""
+                if get(b_doc, b, key) is .Some(bv) {
+                    if get(a_doc, a, key) is .Some(av) {
+                        if !equal(a_doc, av, b_doc, bv) {
+                            ok = false
+                        }
+                    } else {
+                        ok = false
+                    }
+                } else {
+                    ok = false
+                }
+            }
+            ok
+        }
+    }
+}

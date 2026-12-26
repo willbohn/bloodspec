@@ -1,11 +1,11 @@
 /// Command-line entry for bloodspec.
 namespace bloodspec
 
-/// Root command: `bloodspec lint ...`, `--help`, `--version`.
+/// Root command: `bloodspec lint ...`, `bloodspec validate ...`, `--help`, `--version`.
 @derive(cli.Command)
 @cli.Command(name: "bloodspec", version: "0.1.0-dev", about: "OpenAPI and JSON Schema linter")
 pub enum Cli {
-    /// Load and parse OpenAPI or JSON Schema files.
+    /// Validate OpenAPI or JSON Schema files.
     Lint {
         @cli.Command(long: "ruleset", help: "YAML or JSON rules file")
         ruleset: Option<str>,
@@ -14,9 +14,18 @@ pub enum Cli {
         @cli.Command(positional: true, help: "Spec files, or - for stdin")
         paths: Vec<str>,
     }
+    /// Validate specs, or instances against `--schema`.
+    Validate {
+        @cli.Command(long: "schema", help: "JSON Schema file for instance validation")
+        schema: Option<str>,
+        @cli.Command(long: "format", default: "text", help: "text, json, or sarif")
+        format: str,
+        @cli.Command(positional: true, help: "Spec or instance files, or - for stdin")
+        paths: Vec<str>,
+    }
 }
 
-/// Program entry. Returns 0 on a clean load, 1 on load errors, 2 on usage errors.
+/// Program entry. Returns 0 on a clean validation, 1 on load or validation errors, 2 on usage errors.
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         run()
@@ -24,11 +33,12 @@ pub fn main() -> u8 {
 }
 
 /// Parses argv and runs the selected command.
-pub fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+pub fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random } {
     try {
         let cmd = cli.parse<Cli>(std.os.args())?
         match cmd {
             .Lint { ruleset, format, paths } => run_lint(ruleset, format, paths)?,
+            .Validate { schema, format, paths } => run_validate(schema, format, paths)?,
         }
     } catch {
         std.sys.IoError { .. } => 1,
@@ -36,7 +46,7 @@ pub fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     }
 }
 
-priv fn run_lint(ruleset: Option<str>, format_name: str, paths: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn run_lint(ruleset: Option<str>, format_name: str, paths: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { std.sys.IoError } {
     if paths.is_empty() {
         std.sys.Stdio.eprintln("error: lint requires at least one path")
         std.sys.Stdio.eprintln("Usage: bloodspec lint <path...> [--ruleset <file>] [--format text|json|sarif]")
@@ -46,42 +56,108 @@ priv fn run_lint(ruleset: Option<str>, format_name: str, paths: Vec<str>) -> u8 
         std.sys.Stdio.eprintln("error: unknown format '$format_name' (expected text, json, or sarif)")
         return 2
     }
+    if reject_dup_stdin(paths) {
+        return 2
+    }
+    let diags: Vec<bloodspec.diag.Diagnostic> = []
+    if ruleset is .Some(rules_path) {
+        load_only(rules_path, mut diags)
+    }
+    validate_paths(paths, mut diags)?
+    finish(format, diags)?
+}
+
+priv fn run_validate(schema: Option<str>, format_name: str, paths: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { std.sys.IoError } {
+    if paths.is_empty() {
+        std.sys.Stdio.eprintln("error: validate requires at least one path")
+        std.sys.Stdio.eprintln("Usage: bloodspec validate <path...> [--schema <schema-file>] [--format text|json|sarif]")
+        return 2
+    }
+    let .Some(format) = bloodspec.diag.parse_format(format_name) else {
+        std.sys.Stdio.eprintln("error: unknown format '$format_name' (expected text, json, or sarif)")
+        return 2
+    }
+    if reject_dup_stdin(paths) {
+        return 2
+    }
+    let diags: Vec<bloodspec.diag.Diagnostic> = []
+    if schema is .Some(schema_path) {
+        validate_instances(schema_path, paths, mut diags)?
+    } else {
+        validate_paths(paths, mut diags)?
+    }
+    finish(format, diags)?
+}
+
+priv fn reject_dup_stdin(paths: Vec<str>) -> bool needs { std.sys.Stdio } {
     let seen_stdin: bool = false
     for p in paths {
         if p == "-" {
             if seen_stdin {
                 std.sys.Stdio.eprintln("error: stdin path '-' may be given only once")
-                return 2
+                return true
             }
             seen_stdin = true
         }
     }
-    let diags: Vec<bloodspec.diag.Diagnostic> = []
-    if ruleset is .Some(rules_path) {
-        load_one(rules_path, mut diags)
-    }
+    false
+}
+
+priv fn validate_paths(paths: Vec<str>, mut diags: Vec<bloodspec.diag.Diagnostic>) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { std.sys.IoError } {
     for p in paths {
-        load_one(p, mut diags)
+        try {
+            let loaded = load_input(p)?
+            let resolver = bloodspec.ref.Resolver.new()?
+            let idx = resolver.add_doc(loaded)
+            bloodspec.check.validate_doc(mut resolver, idx, mut diags)
+        } catch {
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+            load_err => diags.push(bloodspec.diag.from_load_error(load_err)),
+        }
     }
+}
+
+priv fn validate_instances(schema_path: str, paths: Vec<str>, mut diags: Vec<bloodspec.diag.Diagnostic>) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { std.sys.IoError } {
+    try {
+        let schema = bloodspec.load.load_path(schema_path)?
+        for p in paths {
+            try {
+                let inst = load_input(p)?
+                let resolver = bloodspec.ref.Resolver.new()?
+                let sidx = resolver.add_doc(schema.clone())
+                let iidx = resolver.add_doc(inst)
+                bloodspec.check.validate_against_schema(mut resolver, sidx, iidx, mut diags)
+            } catch {
+                std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+                load_err => diags.push(bloodspec.diag.from_load_error(load_err)),
+            }
+        }
+    } catch {
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        load_err => diags.push(bloodspec.diag.from_load_error(load_err)),
+    }
+}
+
+priv fn load_input(path: str) -> bloodspec.load.LoadedDoc needs { std.sys.Fs, std.sys.Stdio } fails { bloodspec.load.LoadError } {
+    if path == "-" {
+        bloodspec.load.load_stdin()?
+    } else {
+        bloodspec.load.load_path(path)?
+    }
+}
+
+priv fn load_only(path: str, mut diags: Vec<bloodspec.diag.Diagnostic>) -> () needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        let _ = load_input(path)?
+    } catch {
+        err => diags.push(bloodspec.diag.from_load_error(err)),
+    }
+}
+
+priv fn finish(format: bloodspec.diag.Format, diags: Vec<bloodspec.diag.Diagnostic>) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let rendered = bloodspec.diag.render(format, diags)
     if !rendered.is_empty() {
         std.sys.Stdio.write_out(rendered)?
     }
     if diags.is_empty() { 0 } else { 1 }
-}
-
-priv fn load_one(path: str, mut diags: Vec<bloodspec.diag.Diagnostic>) -> () needs { std.sys.Fs, std.sys.Stdio } {
-    if path == "-" {
-        try {
-            let _ = bloodspec.load.load_stdin()?
-        } catch {
-            err => diags.push(bloodspec.diag.from_load_error(err)),
-        }
-    } else {
-        try {
-            let _ = bloodspec.load.load_path(path)?
-        } catch {
-            err => diags.push(bloodspec.diag.from_load_error(err)),
-        }
-    }
 }
