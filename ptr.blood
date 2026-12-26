@@ -1,0 +1,172 @@
+/// RFC 6901 JSON Pointer parsing, unescaping, and evaluation.
+namespace bloodspec.ptr
+
+/// Failure while parsing or evaluating a JSON Pointer.
+pub enum PtrError {
+    Invalid { msg: str }
+    Missing { token: str }
+}
+
+/// One parsed JSON Pointer: empty `tokens` means the document root.
+pub struct Pointer {
+    pub tokens: Vec<str>
+}
+
+/// Parses a JSON Pointer (`""`, `/`, `/foo/bar`) after optional URI-fragment percent-decoding.
+pub fn parse(raw: str) -> Pointer fails { PtrError } {
+    let decoded = percent_decode(raw)?
+    if decoded.is_empty() {
+        Pointer { tokens: [] }
+    } else if !decoded.starts_with("/") {
+        fail .Invalid { msg: "JSON Pointer must be empty or start with '/'" }
+    } else {
+        let tokens: Vec<str> = []
+        let body = decoded[1..].clone()
+        if body.is_empty() {
+            tokens.push("")
+        } else {
+            let parts = body.split("/")
+            for p in parts {
+                tokens.push(unescape(p)?)
+            }
+        }
+        Pointer { tokens }
+    }
+}
+
+/// Parses a URI fragment: `#`, `#/foo`, or a percent-encoded fragment such as `#/a%2Fb`.
+pub fn parse_fragment(fragment: str) -> Pointer fails { PtrError } {
+    if fragment.is_empty() || fragment == "#" {
+        Pointer { tokens: [] }
+    } else if fragment.starts_with("#") {
+        parse(fragment[1..])?
+    } else {
+        parse(fragment)?
+    }
+}
+
+/// Evaluates `pointer` against `root` in `doc`.
+pub fn eval(doc: yaml.Doc, root: yaml.NodeId, pointer: Pointer) -> yaml.NodeId fails { PtrError } {
+    let cur: yaml.NodeId = root
+    for tok in pointer.tokens {
+        cur = step(doc, cur, tok)?
+    }
+    bloodspec.node.resolved(doc, cur)
+}
+
+/// Unescapes one RFC 6901 reference token (`~1` then `~0`).
+pub fn unescape(token: str) -> str fails { PtrError } {
+    let bytes: Vec<u8> = []
+    let n: u64 = token.len()
+    let i: u64 = 0
+    while i < n {
+        let b: u8 = token.byte(i)
+        if b == '~' {
+            if i + 1 >= n {
+                fail .Invalid { msg: "JSON Pointer token ends with '~'" }
+            }
+            let n1: u8 = token.byte(i + 1)
+            if n1 == '0' {
+                bytes.push('~')
+                i += 2
+            } else if n1 == '1' {
+                bytes.push('/')
+                i += 2
+            } else {
+                fail .Invalid { msg: "JSON Pointer '~' must be followed by 0 or 1" }
+            }
+        } else {
+            bytes.push(b)
+            i += 1
+        }
+    }
+    try {
+        std.text.from_utf8(bytes)?
+    } catch {
+        std.Malformed { .. } => fail .Invalid { msg: "JSON Pointer token is not UTF-8" },
+    }
+}
+
+/// Percent-decodes a URI fragment. Invalid `%` sequences fail.
+pub fn percent_decode(raw: str) -> str fails { PtrError } {
+    let bytes: Vec<u8> = []
+    let n: u64 = raw.len()
+    let i: u64 = 0
+    while i < n {
+        let b: u8 = raw.byte(i)
+        if b == '%' {
+            if i + 2 >= n {
+                fail .Invalid { msg: "truncated percent-encoding in JSON Pointer" }
+            }
+            let hi = hex_nibble(raw.byte(i + 1))
+            let lo = hex_nibble(raw.byte(i + 2))
+            if hi > 15 || lo > 15 {
+                fail .Invalid { msg: "invalid percent-encoding in JSON Pointer" }
+            }
+            bytes.push((hi << 4) | lo)
+            i += 3
+        } else {
+            bytes.push(b)
+            i += 1
+        }
+    }
+    try {
+        std.text.from_utf8(bytes)?
+    } catch {
+        std.Malformed { .. } => fail .Invalid { msg: "percent-decoded JSON Pointer is not UTF-8" },
+    }
+}
+
+priv fn step(doc: yaml.Doc, id: yaml.NodeId, token: str) -> yaml.NodeId fails { PtrError } {
+    let rid = bloodspec.node.resolved(doc, id)
+    match doc.kind(rid) {
+        .Map => {
+            if doc.get(rid, token) is .Some(v) {
+                v
+            } else {
+                fail .Missing { token: token.clone() }
+            }
+        },
+        .Seq => {
+            let idx = array_index(token)?
+            if doc.at(rid, idx) is .Some(v) {
+                v
+            } else {
+                fail .Missing { token: token.clone() }
+            }
+        },
+        .Scalar => fail .Missing { token: token.clone() },
+        .Alias => fail .Missing { token: token.clone() },
+        .Doc => fail .Missing { token: token.clone() },
+    }
+}
+
+priv fn array_index(token: str) -> u64 fails { PtrError } {
+    if token.is_empty() {
+        fail .Invalid { msg: "empty array index in JSON Pointer" }
+    }
+    if token == "-" {
+        fail .Missing { token: "-" }
+    }
+    if token.len() > 1 && token.byte(0) == '0' {
+        fail .Invalid { msg: "array index must not have leading zeros" }
+    }
+    try {
+        std.num.parse_u64(token)?
+    } catch {
+        std.Malformed { .. } => fail .Invalid { msg: "invalid array index '$token'" },
+        std.Overflow { .. } => fail .Invalid { msg: "array index '$token' is out of range" },
+    }
+}
+
+priv fn hex_nibble(b: u8) -> u8 {
+    if b >= '0' && b <= '9' {
+        b - '0'
+    } else if b >= 'a' && b <= 'f' {
+        b - 'a' + 10
+    } else if b >= 'A' && b <= 'F' {
+        b - 'A' + 10
+    } else {
+        255
+    }
+}

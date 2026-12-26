@@ -1,0 +1,119 @@
+/// Document detection and validation dispatch for lint and validate.
+namespace bloodspec.check
+
+/// Kind of a loaded document when `--schema` is not set.
+@derive(Copy, Eq) pub enum Kind {
+    OpenApi
+    JsonSchema
+    Unknown
+}
+
+/// Detects OpenAPI vs standalone JSON Schema from the root mapping.
+pub fn detect(loaded: bloodspec.load.LoadedDoc) -> Kind {
+    let root = loaded.doc.root_id() ?? yaml.NodeId { idx: 0 }
+    if bloodspec.node.get(loaded.doc, root, "openapi") is .Some(_) {
+        .OpenApi
+    } else if bloodspec.node.get(loaded.doc, root, "$$schema") is .Some(_) {
+        .JsonSchema
+    } else if looks_like_schema(loaded.doc, root) {
+        .JsonSchema
+    } else {
+        .Unknown
+    }
+}
+
+/// Validates one loaded spec or schema document.
+pub fn validate_doc(mut resolver: bloodspec.ref.Resolver, doc_idx: u64, mut diags: Vec<bloodspec.diag.Diagnostic>) -> () needs { std.sys.Fs } {
+    let loaded = resolver.doc(doc_idx)
+    match detect(loaded) {
+        .OpenApi => bloodspec.openapi.validate(mut resolver, doc_idx, mut diags),
+        .JsonSchema => validate_standalone_schema(mut resolver, doc_idx, mut diags),
+        .Unknown => {
+            let root = loaded.doc.root_id() ?? yaml.NodeId { idx: 0 }
+            let loc = bloodspec.node.loc_of(loaded, resolver.offsets[doc_idx].clone(), root)
+            diags.push(bloodspec.diag.Diagnostic {
+                path: loaded.path.clone(),
+                line: loc.line,
+                col: loc.col,
+                code: "unknown_document",
+                message: "document is neither OpenAPI nor JSON Schema",
+            })
+        },
+    }
+}
+
+/// Validates `instance` against a loaded JSON Schema document.
+pub fn validate_against_schema(mut resolver: bloodspec.ref.Resolver, schema_idx: u64, inst_idx: u64, mut diags: Vec<bloodspec.diag.Diagnostic>) -> () needs { std.sys.Fs } {
+    validate_standalone_schema(mut resolver, schema_idx, mut diags)
+    let sloaded = resolver.doc(schema_idx)
+    let iloaded = resolver.doc(inst_idx)
+    let schema = sloaded.doc.root_id() ?? yaml.NodeId { idx: 0 }
+    let instance = iloaded.doc.root_id() ?? yaml.NodeId { idx: 0 }
+    let dialect = schema_dialect(sloaded)
+    bloodspec.schema.validate_instance(mut resolver, schema_idx, schema, inst_idx, instance, dialect, mut diags)
+}
+
+priv fn validate_standalone_schema(mut resolver: bloodspec.ref.Resolver, doc_idx: u64, mut diags: Vec<bloodspec.diag.Diagnostic>) -> () needs { std.sys.Fs } {
+    let loaded = resolver.doc(doc_idx)
+    let root = loaded.doc.root_id() ?? yaml.NodeId { idx: 0 }
+    let dialect = schema_dialect(loaded)
+    bloodspec.schema.validate_schema(mut resolver, doc_idx, root, dialect, mut diags)
+    walk_schema_refs(mut resolver, doc_idx, dialect, mut diags)
+}
+
+priv fn schema_dialect(loaded: bloodspec.load.LoadedDoc) -> bloodspec.schema.Dialect {
+    let root = loaded.doc.root_id() ?? yaml.NodeId { idx: 0 }
+    if bloodspec.node.get(loaded.doc, root, "$$schema") is .Some(s) {
+        bloodspec.schema.dialect_from_schema_uri(bloodspec.node.as_str(loaded.doc, s) ?? "")
+    } else {
+        .Draft202012
+    }
+}
+
+priv fn walk_schema_refs(mut resolver: bloodspec.ref.Resolver, doc_idx: u64, dialect: bloodspec.schema.Dialect, mut diags: Vec<bloodspec.diag.Diagnostic>) -> () needs { std.sys.Fs } {
+    let loaded = resolver.doc(doc_idx)
+    let n: u64 = loaded.doc.node_count()
+    for i in 0..n {
+        let id = yaml.NodeId { idx: i.to_u32() }
+        if loaded.doc.kind(id) is .Map {
+            if bloodspec.node.ref_of(loaded.doc, id) is .Some(raw) {
+                resolver.reset_stack()
+                try {
+                    let t = resolver.resolve(doc_idx, raw)?
+                    let d = resolver.deref(t)?
+                    if d.doc != doc_idx {
+                        bloodspec.schema.validate_schema(mut resolver, d.doc, d.node, dialect, mut diags)
+                    }
+                } catch {
+                    err => {
+                        let loc = bloodspec.node.loc_of(loaded, resolver.offsets[doc_idx].clone(), bloodspec.node.ref_node(loaded.doc, id) ?? id)
+                        diags.push(bloodspec.diag.Diagnostic {
+                            path: loaded.path.clone(),
+                            line: loc.line,
+                            col: loc.col,
+                            code: err.code(),
+                            message: err.message(),
+                        })
+                    },
+                }
+            }
+        }
+    }
+}
+
+priv fn looks_like_schema(doc: yaml.Doc, root: yaml.NodeId) -> bool {
+    if bloodspec.node.as_bool(doc, root) is .Some(_) {
+        true
+    } else if bloodspec.node.is_map(doc, root) {
+        bloodspec.node.get(doc, root, "type") is .Some(_)
+            || bloodspec.node.get(doc, root, "properties") is .Some(_)
+            || bloodspec.node.get(doc, root, "$$ref") is .Some(_)
+            || bloodspec.node.get(doc, root, "allOf") is .Some(_)
+            || bloodspec.node.get(doc, root, "anyOf") is .Some(_)
+            || bloodspec.node.get(doc, root, "oneOf") is .Some(_)
+            || bloodspec.node.get(doc, root, "items") is .Some(_)
+            || bloodspec.node.get(doc, root, "prefixItems") is .Some(_)
+    } else {
+        false
+    }
+}

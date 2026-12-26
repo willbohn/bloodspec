@@ -1,0 +1,64 @@
+namespace bloodspec.ptr
+
+test "empty pointer and root fragment" {
+    let p = parse("")?
+    assert p.tokens.is_empty()
+    let h = parse_fragment("#")?
+    assert h.tokens.is_empty()
+}
+
+test "unescapes ~0 and ~1" {
+    assert unescape("a~1b")? == "a/b"
+    assert unescape("m~0n")? == "m~n"
+    assert unescape("~01")? == "~1"
+}
+
+test "percent-decodes %2F before splitting" {
+    let p = parse_fragment("#/a%2Fb")?
+    assert p.tokens.len() == 2
+    assert p.tokens[0] == "a"
+    assert p.tokens[1] == "b"
+}
+
+test "rejects invalid tilde escape" {
+    let failed: bool = false
+    try {
+        let _ = unescape("a~2b")?
+    } catch {
+        PtrError.Invalid { .. } => {
+            failed = true
+        },
+        PtrError.Missing { .. } => {
+            failed = false
+        },
+    }
+    assert failed
+}
+
+test "evaluates object and array pointers" {
+    let loaded = bloodspec.load.load_bytes_with("t.json", "{\"foo\":[\"bar\",\"baz\"],\"a/b\":1,\"m~n\":2}", bloodspec.load.default_options())?
+    let root = loaded.doc.root_id() ?? yaml.NodeId { idx: 0 }
+    let p = parse("/foo/1")?
+    let n = eval(loaded.doc, root, p)?
+    assert (loaded.doc.as_str(n) ?? "") == "baz"
+    let slash = parse("/a~1b")?
+    let s = eval(loaded.doc, root, slash)?
+    assert (loaded.doc.as_i64(s) ?? 0) == 1
+}
+
+test "missing token is Missing" {
+    let loaded = bloodspec.load.load_bytes_with("t.json", "{\"foo\":1}", bloodspec.load.default_options())?
+    let root = loaded.doc.root_id() ?? yaml.NodeId { idx: 0 }
+    let failed: bool = false
+    try {
+        let _ = eval(loaded.doc, root, parse("/nope")?)?
+    } catch {
+        PtrError.Missing { token } => {
+            failed = token == "nope"
+        },
+        PtrError.Invalid { .. } => {
+            failed = false
+        },
+    }
+    assert failed
+}

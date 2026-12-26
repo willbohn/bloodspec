@@ -3,5 +3,5 @@ Package {
     version: "0.1.0-dev"
     entry: "bloodspec.main"
     toolchain: "0.0.23"
-    deps: [Dep { name: "yaml", source: .Blood }]
+    deps: [Dep { name: "yaml", source: .Blood }, Dep { name: "regex", source: .Git { url: "https://github.com/anomalyco/blood.git", tag: "v0.0.23", path: "pkg/regex" } }]
 }

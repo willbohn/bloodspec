@@ -1,0 +1,233 @@
+/// Local `$ref` resolution with file caching, cycle detection, and budgets.
+namespace bloodspec.ref
+
+/// Default maximum `$ref` hops while resolving one reference chain.
+pub const MAX_REF_DEPTH: u64 = 64
+
+/// Default maximum `$ref` expansions across one validation run.
+pub const MAX_REF_EXPANSIONS: u64 = 10_000
+
+/// A node reached by resolving a `$ref`.
+@derive(Copy) pub struct Target {
+    pub doc: u64
+    pub node: yaml.NodeId
+}
+
+/// Typed `$ref` failure, reported at the referencing node.
+pub enum RefError {
+    InvalidPointer { msg: str }
+    Unresolved { target: str }
+    Cycle { target: str }
+    Remote { target: str }
+    Load { path: str, msg: str }
+    Depth
+    Expansion
+}
+
+/// Loaded documents plus a path cache for relative `$ref` targets.
+pub struct Resolver {
+    pub docs: Vec<bloodspec.load.LoadedDoc>
+    pub offsets: Vec<Vec<u64>>
+    cache: std.SecureMap<str, u64>
+    stack: Vec<str>
+    depth: u64
+    expansions: u64
+    max_depth: u64
+    max_expansions: u64
+}
+
+/// Builds an empty resolver. Call `add_doc` for the root document before resolving.
+pub fn Resolver.new() -> Resolver needs { std.sys.Random } fails { std.sys.IoError } {
+    Resolver.with_limits(MAX_REF_DEPTH, MAX_REF_EXPANSIONS)?
+}
+
+/// Same as `new`, with explicit resolution budgets.
+pub fn Resolver.with_limits(max_depth: u64, max_expansions: u64) -> Resolver needs { std.sys.Random } fails { std.sys.IoError } {
+    Resolver {
+        docs: [],
+        offsets: [],
+        cache: std.SecureMap.new()?,
+        stack: [],
+        depth: 0,
+        expansions: 0,
+        max_depth,
+        max_expansions,
+    }
+}
+
+/// Records `loaded` and returns its document index.
+pub fn Resolver.add_doc(mut r: Resolver, move loaded: bloodspec.load.LoadedDoc) -> u64 {
+    let idx: u64 = r.docs.len()
+    let key = cache_key(loaded.path)
+    r.cache.insert(key, idx)
+    r.offsets.push(bloodspec.node.index_offsets(loaded))
+    r.docs.push(loaded)
+    idx
+}
+
+/// Document at `idx`.
+pub fn Resolver.doc(r: Resolver, idx: u64) -> bloodspec.load.LoadedDoc {
+    r.docs[idx].clone()
+}
+
+/// Resolves `$ref` text `raw` found in document `from`.
+pub fn Resolver.resolve(mut r: Resolver, from: u64, raw: str) -> Target needs { std.sys.Fs } fails { RefError } {
+    r.expansions += 1
+    if r.expansions > r.max_expansions {
+        fail .Expansion
+    }
+    if is_remote(raw) {
+        fail .Remote { target: raw.clone() }
+    }
+    let (path_part, frag) = split_ref(raw)
+    let target_doc: u64 = if path_part.is_empty() {
+        from
+    } else {
+        load_relative(mut r, from, path_part)?
+    }
+    let pointer = bloodspec.ptr.parse_fragment(frag) catch {
+        bloodspec.ptr.PtrError.Invalid { msg } => fail .InvalidPointer { msg },
+        bloodspec.ptr.PtrError.Missing { token } => fail .InvalidPointer { msg: "missing token $token" },
+    }
+    let loaded = r.docs[target_doc].clone()
+    let root = loaded.doc.root_id() ?? yaml.NodeId { idx: 0 }
+    let node = bloodspec.ptr.eval(loaded.doc, root, pointer) catch {
+        bloodspec.ptr.PtrError.Invalid { msg } => fail .InvalidPointer { msg },
+        bloodspec.ptr.PtrError.Missing { token } => fail .Unresolved { target: "$raw (missing '$token')" },
+    }
+    Target { doc: target_doc, node }
+}
+
+/// Follows `$ref` chains until a non-reference node, detecting cycles.
+pub fn Resolver.deref(mut r: Resolver, start: Target) -> Target needs { std.sys.Fs } fails { RefError } {
+    r.reset_stack()
+    let cur: Target = start
+    loop {
+        let loaded = r.doc(cur.doc)
+        if bloodspec.node.ref_of(loaded.doc, cur.node) is .Some(raw) {
+            let key = hop_key(loaded.path, cur.node)
+            if stack_has(r.stack, key) {
+                r.reset_stack()
+                fail .Cycle { target: raw.clone() }
+            }
+            r.depth += 1
+            if r.depth > r.max_depth {
+                r.reset_stack()
+                fail .Depth
+            }
+            r.stack.push(key)
+            try {
+                cur = r.resolve(cur.doc, raw)?
+            } catch {
+                err => {
+                    r.reset_stack()
+                    fail err
+                },
+            }
+        } else {
+            r.reset_stack()
+            break cur
+        }
+    }
+}
+
+/// Clears the active resolution stack after a successful or failed walk.
+pub fn Resolver.reset_stack(mut r: Resolver) {
+    r.stack.clear()
+    r.depth = 0
+}
+
+/// Diagnostic code for `err`.
+pub fn RefError.code(err: RefError) -> str {
+    match err {
+        .InvalidPointer { .. } => "invalid_pointer",
+        .Unresolved { .. } => "unresolved_ref",
+        .Cycle { .. } => "ref_cycle",
+        .Remote { .. } => "remote_ref",
+        .Load { .. } => "ref_load",
+        .Depth => "ref_depth",
+        .Expansion => "ref_expansion",
+    }
+}
+
+/// Human-readable message for `err`.
+pub fn RefError.message(err: RefError) -> str {
+    match err {
+        .InvalidPointer { msg } => msg.clone(),
+        .Unresolved { target } => "unresolved $$ref '$target'",
+        .Cycle { target } => "cyclic $$ref '$target'",
+        .Remote { target } => "remote $$ref '$target' is disabled",
+        .Load { path, msg } => "cannot load $$ref file $path ($msg)",
+        .Depth => "$$ref resolution exceeded the depth budget",
+        .Expansion => "$$ref resolution exceeded the expansion budget",
+    }
+}
+
+priv fn load_relative(mut r: Resolver, from: u64, rel: str) -> u64 needs { std.sys.Fs } fails { RefError } {
+    if is_remote(rel) {
+        fail .Remote { target: rel.clone() }
+    }
+    let base = r.docs[from].path.clone()
+    let joined = resolve_path(base, rel)
+    let key = cache_key(joined)
+    if r.cache.get_cloned(key) is .Some(idx) {
+        idx
+    } else {
+        try {
+            let loaded = bloodspec.load.load_path(joined)?
+            r.add_doc(loaded)
+        } catch {
+            err => fail .Load { path: joined, msg: err.message() },
+        }
+    }
+}
+
+priv fn resolve_path(base_file: str, rel: str) -> str {
+    if rel.starts_with("/") {
+        std.path.normalize(rel)
+    } else {
+        let dir = file_dir(base_file)
+        std.path.normalize(std.path.join(dir, rel))
+    }
+}
+
+priv fn file_dir(path: str) -> str {
+    if path == "-" || path.is_empty() {
+        "."
+    } else {
+        std.path.parent(path) ?? "."
+    }
+}
+
+priv fn cache_key(path: str) -> str {
+    if path == "-" {
+        "-"
+    } else {
+        std.path.normalize(path)
+    }
+}
+
+priv fn split_ref(raw: str) -> (str, str) {
+    if raw.starts_with("#") {
+        ("", raw.clone())
+    } else if (try std.text.find(raw, "#")) is .Ok(at) {
+        (raw[..at].clone(), raw[at..].clone())
+    } else {
+        (raw.clone(), "#")
+    }
+}
+
+priv fn is_remote(raw: str) -> bool {
+    raw.starts_with("http://") || raw.starts_with("https://")
+}
+
+priv fn hop_key(path: str, node: yaml.NodeId) -> str {
+    let out: str = path.clone()
+    out.push("#")
+    std.text.push_u64(mut out, node.idx.to_u64())
+    out
+}
+
+priv fn stack_has(stack: Vec<str>, key: str) -> bool {
+    stack.contains(key)
+}
