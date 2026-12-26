@@ -1,0 +1,7 @@
+Package {
+    name: "bloodspec"
+    version: "0.1.0-dev"
+    entry: "bloodspec.main"
+    toolchain: "0.0.23"
+    deps: [Dep { name: "yaml", source: .Blood }]
+}

@@ -1,0 +1,223 @@
+/// Unified YAML/JSON document loader and typed load failures.
+namespace bloodspec.load
+
+/// Default maximum input size: 16 MiB.
+pub const MAX_INPUT_BYTES: u64 = 16_777_216
+
+/// Default maximum nesting depth.
+pub const MAX_DEPTH: u64 = 128
+
+/// Default maximum node count.
+pub const MAX_NODES: u64 = 1_000_000
+
+/// Default maximum alias expansions when resolving aliases after parse.
+pub const MAX_ALIAS_EXPANSIONS: u64 = 10_000
+
+/// Default maximum decoded scalar bytes.
+pub const MAX_DECODED_BYTES: u64 = 67_108_864
+
+/// One successfully parsed YAML or JSON document.
+pub struct LoadedDoc {
+    pub path: str,
+    pub source: str,
+    pub doc: yaml.Doc,
+    pub index: bloodspec.span.LineIndex,
+}
+
+/// Failure while reading or parsing a spec or ruleset.
+pub enum LoadError {
+    Io { path: str, kind: std.sys.IoKind },
+    Utf8 { path: str },
+    Parse { path: str, kind: yaml.ErrorKind, line: u64, col: u64, offset: u64, msg: str },
+    AliasBudget { path: str },
+}
+
+/// Strict parse options used for every spec and ruleset.
+pub fn default_options() -> yaml.Options {
+    yaml.Options {
+        max_depth: MAX_DEPTH,
+        max_nodes: MAX_NODES,
+        max_alias_expansions: MAX_ALIAS_EXPANSIONS,
+        max_decoded_bytes: MAX_DECODED_BYTES,
+        max_input_bytes: MAX_INPUT_BYTES,
+        allow_duplicate_keys: false,
+        validate_aliases: true,
+        hash_seed: 0,
+    }
+}
+
+/// Reads `path` and parses it as YAML 1.2.2 or JSON.
+pub fn load_path(path: str) -> LoadedDoc needs { std.sys.Fs } fails { LoadError } {
+    load_path_with(path, default_options())?
+}
+
+/// Reads `path` with explicit parse `options`.
+pub fn load_path_with(path: str, options: yaml.Options) -> LoadedDoc needs { std.sys.Fs } fails { LoadError } {
+    let bytes: Vec<u8> = []
+    try {
+        bytes = std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail .Io { path: p, kind },
+    }
+    load_bytes_with(path, bytes, options)?
+}
+
+/// Reads stdin and parses it as YAML 1.2.2 or JSON.
+pub fn load_stdin() -> LoadedDoc needs { std.sys.Stdio } fails { LoadError } {
+    load_stdin_with(default_options())?
+}
+
+/// Reads stdin with explicit parse `options`.
+pub fn load_stdin_with(options: yaml.Options) -> LoadedDoc needs { std.sys.Stdio } fails { LoadError } {
+    let cap: u64 = options.max_input_bytes + 1
+    let buf = std.sys.Stdio.read_all_bytes(cap) catch {
+        std.sys.IoError { kind, path } => fail .Io { path: if path.is_empty() { "<stdin>" } else { path }, kind },
+    }
+    load_bytes_with("-", buf.view_of(), options)?
+}
+
+/// Parses `source` already decoded as UTF-8 text.
+priv fn load_text(path: str, source: str) -> LoadedDoc fails { LoadError } {
+    load_text_with(path, source, default_options())?
+}
+
+/// Parses UTF-8 `source` with explicit parse `options`.
+priv fn load_text_with(path: str, source: str, options: yaml.Options) -> LoadedDoc fails { LoadError } {
+    let bytes: [u8] = source
+    load_bytes_with(path, bytes, options)?
+}
+
+/// Parses raw `bytes` with default options.
+priv fn load_bytes(path: str, bytes: [u8]) -> LoadedDoc fails { LoadError } {
+    load_bytes_with(path, bytes, default_options())?
+}
+
+/// Parses raw `bytes` with explicit parse `options`.
+pub fn load_bytes_with(path: str, bytes: [u8], options: yaml.Options) -> LoadedDoc fails { LoadError } {
+    if bytes.len > options.max_input_bytes {
+        fail .Parse {
+            path: path.clone(),
+            kind: .InputTooLarge,
+            line: 1,
+            col: 1,
+            offset: options.max_input_bytes,
+            msg: "input exceeds max_input_bytes",
+        }
+    }
+    try {
+        std.bytes.validate_utf8(bytes)?
+    } catch {
+        std.Malformed { .. } => fail .Utf8 { path: path.clone() },
+    }
+    let source: str = ""
+    try {
+        source = std.text.from_utf8_slice(bytes)?
+    } catch {
+        std.Malformed { .. } => fail .Utf8 { path: path.clone() },
+    }
+    let index = bloodspec.span.LineIndex.from_text(source)
+    let parsed = yaml.parse_bytes_with(bytes, options) catch {
+        yaml.Error { kind, offset, msg, .. } => {
+            let loc = index.loc_span(source, bloodspec.span.Span { start: offset, end: offset })
+            fail .Parse {
+                path: path.clone(),
+                kind,
+                line: loc.line,
+                col: loc.col,
+                offset,
+                msg,
+            }
+        },
+    }
+    check_alias_budget(path, parsed, options.max_alias_expansions)?
+    LoadedDoc {
+        path: path.clone(),
+        source: source.clone(),
+        doc: parsed,
+        index,
+    }
+}
+
+priv fn check_alias_budget(path: str, doc: yaml.Doc, budget: u64) -> () fails { LoadError } {
+    let n: u64 = doc.node_count()
+    for i in 0..n {
+        let id = yaml.NodeId { idx: i.to_u32() }
+        if doc.kind(id) is .Alias {
+            let left: u64 = budget
+            if doc.resolve_with_budget(id, mut left) is .None {
+                fail .AliasBudget { path: path.clone() }
+            }
+        }
+    }
+}
+
+/// Path associated with `err`.
+pub fn LoadError.path(err: LoadError) -> str {
+    match err {
+        .Io { path, .. } => path.clone(),
+        .Utf8 { path } => path.clone(),
+        .Parse { path, .. } => path.clone(),
+        .AliasBudget { path } => path.clone(),
+    }
+}
+
+/// 1-based line for `err`. I/O and UTF-8 failures report line 1.
+pub fn LoadError.line(err: LoadError) -> u64 {
+    match err {
+        .Io { .. } => 1,
+        .Utf8 { .. } => 1,
+        .Parse { line, .. } => line,
+        .AliasBudget { .. } => 1,
+    }
+}
+
+/// 1-based column for `err`. I/O and UTF-8 failures report column 1.
+pub fn LoadError.col(err: LoadError) -> u64 {
+    match err {
+        .Io { .. } => 1,
+        .Utf8 { .. } => 1,
+        .Parse { col, .. } => col,
+        .AliasBudget { .. } => 1,
+    }
+}
+
+/// Stable diagnostic code for `err`.
+pub fn LoadError.code(err: LoadError) -> str {
+    match err {
+        .Io { .. } => "io",
+        .Utf8 { .. } => "utf8",
+        .Parse { kind, .. } => parse_code(kind),
+        .AliasBudget { .. } => "alias_limit",
+    }
+}
+
+/// Human-readable message for `err`.
+pub fn LoadError.message(err: LoadError) -> str {
+    match err {
+        .Io { path, kind } => "cannot read $path ($kind)",
+        .Utf8 { path } => "$path is not valid UTF-8",
+        .Parse { msg, .. } => msg.clone(),
+        .AliasBudget { path } => "$path exceeds the alias expansion budget",
+    }
+}
+
+priv fn parse_code(kind: yaml.ErrorKind) -> str {
+    match kind {
+        .Syntax => "syntax",
+        .UnexpectedEof => "syntax",
+        .InvalidUtf8 => "utf8",
+        .InvalidEscape => "syntax",
+        .InvalidIndent => "syntax",
+        .InvalidTab => "syntax",
+        .InvalidDirective => "syntax",
+        .DuplicateKey => "duplicate_key",
+        .UndefinedAlias => "undefined_alias",
+        .MultipleDocuments => "syntax",
+        .ImplicitKeyTooLong => "syntax",
+        .DepthLimit => "depth_limit",
+        .NodeLimit => "node_limit",
+        .AliasLimit => "alias_limit",
+        .DecodedLimit => "decoded_limit",
+        .InputTooLarge => "input_too_large",
+    }
+}

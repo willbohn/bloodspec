@@ -1,0 +1,259 @@
+namespace bloodspec.load
+
+const OPENAPI_30: str = """
+openapi: 3.0.3
+info:
+  title: Sample
+  version: 1.0.0
+paths: {}
+"""
+
+const OPENAPI_31: str = "{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"Sample\",\"version\":\"1.0.0\"},\"paths\":{}}"
+
+const JSON_SCHEMA: str = "{\"$$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}}}"
+
+test "loads OpenAPI 3.0 YAML" {
+    let doc = load_text("openapi.yaml", OPENAPI_30)?
+    let root = doc.doc.root_id() ?? yaml.NodeId { idx: 0 }
+    let version = doc.doc.get(root, "openapi")
+    assert version is .Some(_)
+    if version is .Some(id) {
+        assert (doc.doc.as_str(id) ?? "") == "3.0.3"
+    }
+}
+
+test "loads OpenAPI 3.1 JSON" {
+    let doc = load_text("openapi.json", OPENAPI_31)?
+    let root = doc.doc.root_id() ?? yaml.NodeId { idx: 0 }
+    let version = doc.doc.get(root, "openapi")
+    assert version is .Some(_)
+    if version is .Some(id) {
+        assert (doc.doc.as_str(id) ?? "") == "3.1.0"
+    }
+}
+
+test "loads standalone JSON Schema" {
+    let doc = load_text("schema.json", JSON_SCHEMA)?
+    let root = doc.doc.root_id() ?? yaml.NodeId { idx: 0 }
+    assert doc.doc.get(root, "type") is .Some(_)
+    assert doc.doc.get(root, "$$schema") is .Some(_)
+}
+
+test "rejects duplicate keys" {
+    let failed: bool = false
+    try {
+        let _ = load_text("dup.yaml", "a: 1\nb: 2\na: 3\n")?
+    } catch {
+        LoadError.Parse { kind, line, col, .. } => {
+            failed = kind is .DuplicateKey && line == 3 && col >= 1
+        },
+        LoadError.Io { .. } => {
+            failed = false
+        },
+        LoadError.Utf8 { .. } => {
+            failed = false
+        },
+        LoadError.AliasBudget { .. } => {
+            failed = false
+        },
+    }
+    assert failed
+}
+
+test "reports malformed YAML with line and column" {
+    let failed: bool = false
+    try {
+        let _ = load_text("bad.yaml", "a: [\n")?
+    } catch {
+        LoadError.Parse { kind, line, col, .. } => {
+            failed = (kind is .Syntax || kind is .UnexpectedEof) && line >= 1 && col >= 1
+        },
+        LoadError.Io { .. } => {
+            failed = false
+        },
+        LoadError.Utf8 { .. } => {
+            failed = false
+        },
+        LoadError.AliasBudget { .. } => {
+            failed = false
+        },
+    }
+    assert failed
+}
+
+test "reports malformed JSON with line and column" {
+    let failed: bool = false
+    try {
+        let _ = load_text("bad.json", "{")?
+    } catch {
+        LoadError.Parse { kind, line, col, .. } => {
+            failed = (kind is .Syntax || kind is .UnexpectedEof) && line >= 1 && col >= 1
+        },
+        LoadError.Io { .. } => {
+            failed = false
+        },
+        LoadError.Utf8 { .. } => {
+            failed = false
+        },
+        LoadError.AliasBudget { .. } => {
+            failed = false
+        },
+    }
+    assert failed
+}
+
+test "missing file is an IO error" {
+    provide { std.sys.MemFs } {
+        let failed: bool = false
+        try {
+            let _ = load_path("missing.yaml")?
+        } catch {
+            LoadError.Io { path, kind } => {
+                failed = path == "missing.yaml" && kind is .NotFound
+            },
+            LoadError.Utf8 { .. } => {
+                failed = false
+            },
+            LoadError.Parse { .. } => {
+                failed = false
+            },
+            LoadError.AliasBudget { .. } => {
+                failed = false
+            },
+        }
+        assert failed
+    }
+}
+
+test "loads a file from MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("openapi.yaml", std.bytes.of_str(OPENAPI_30))?
+        let doc = load_path("openapi.yaml")?
+        assert doc.path == "openapi.yaml"
+        let root = doc.doc.root_id() ?? yaml.NodeId { idx: 0 }
+        assert doc.doc.get(root, "openapi") is .Some(_)
+    }
+}
+
+test "rejects malformed UTF-8" {
+    let bytes: Vec<u8> = [0xFF, 0xFE]
+    let failed: bool = false
+    try {
+        let _ = load_bytes("bad.bin", bytes)?
+    } catch {
+        LoadError.Utf8 { path } => {
+            failed = path == "bad.bin"
+        },
+        LoadError.Parse { kind, .. } => {
+            failed = kind is .InvalidUtf8
+        },
+        LoadError.Io { .. } => {
+            failed = false
+        },
+        LoadError.AliasBudget { .. } => {
+            failed = false
+        },
+    }
+    assert failed
+}
+
+test "rejects alias expansion over budget" {
+    let opts = yaml.Options {
+        max_alias_expansions: 0,
+        allow_duplicate_keys: false,
+        validate_aliases: true,
+        max_input_bytes: 4096,
+        max_depth: 32,
+        max_nodes: 1000,
+        max_decoded_bytes: 4096,
+    }
+    let src: str = "a: &a 1\nb: *a\n"
+    let failed: bool = false
+    try {
+        let _ = load_text_with("alias.yaml", src, opts)?
+    } catch {
+        LoadError.AliasBudget { path } => {
+            failed = path == "alias.yaml"
+        },
+        LoadError.Parse { kind, .. } => {
+            failed = kind is .AliasLimit
+        },
+        LoadError.Io { .. } => {
+            failed = false
+        },
+        LoadError.Utf8 { .. } => {
+            failed = false
+        },
+    }
+    assert failed
+}
+
+test "rejects input over the size budget" {
+    let opts = yaml.Options {
+        max_input_bytes: 4,
+        allow_duplicate_keys: false,
+        validate_aliases: true,
+        max_depth: 32,
+        max_nodes: 1000,
+        max_alias_expansions: 10,
+        max_decoded_bytes: 4096,
+    }
+    let failed: bool = false
+    try {
+        let _ = load_text_with("big.yaml", "abcd: 1\n", opts)?
+    } catch {
+        LoadError.Parse { kind, .. } => {
+            failed = kind is .InputTooLarge
+        },
+        LoadError.Io { .. } => {
+            failed = false
+        },
+        LoadError.Utf8 { .. } => {
+            failed = false
+        },
+        LoadError.AliasBudget { .. } => {
+            failed = false
+        },
+    }
+    assert failed
+}
+
+test "rejects nesting over the depth budget" {
+    let opts = yaml.Options {
+        max_depth: 2,
+        allow_duplicate_keys: false,
+        validate_aliases: true,
+        max_input_bytes: 4096,
+        max_nodes: 1000,
+        max_alias_expansions: 10,
+        max_decoded_bytes: 4096,
+    }
+    let failed: bool = false
+    try {
+        let _ = load_text_with("deep.yaml", "[[[[1]]]]\n", opts)?
+    } catch {
+        LoadError.Parse { kind, .. } => {
+            failed = kind is .DepthLimit
+        },
+        LoadError.Io { .. } => {
+            failed = false
+        },
+        LoadError.Utf8 { .. } => {
+            failed = false
+        },
+        LoadError.AliasBudget { .. } => {
+            failed = false
+        },
+    }
+    assert failed
+}
+
+test "stdin load uses Capture bytes" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(OPENAPI_31)
+        let doc = load_stdin()?
+        assert doc.path == "-"
+        let root = doc.doc.root_id() ?? yaml.NodeId { idx: 0 }
+        assert doc.doc.get(root, "openapi") is .Some(_)
+    }
+}
