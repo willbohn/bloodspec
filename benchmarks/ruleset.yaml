@@ -1,0 +1,102 @@
+# Matched custom ruleset for bloodspec vs Spectral.
+# Both tools load this file and evaluate the same core functions.
+rules:
+  info-description:
+    description: Info object must have a description.
+    severity: warn
+    given: $.info
+    then:
+      field: description
+      function: truthy
+  info-title:
+    description: Info object must have a title.
+    severity: error
+    given: $.info
+    then:
+      field: title
+      function: truthy
+  info-version:
+    description: Info object must have a version.
+    severity: error
+    given: $.info
+    then:
+      field: version
+      function: truthy
+  path-keys:
+    description: Path keys must start with /.
+    severity: error
+    given: $.paths[*]~
+    then:
+      function: pattern
+      functionOptions:
+        match: "^/"
+  operation-operationId:
+    description: Operations should declare an operationId.
+    severity: warn
+    given: $.paths[*]['get','put','post','delete','options','head','patch','trace']
+    then:
+      field: operationId
+      function: truthy
+  operation-operationId-casing:
+    description: operationId values should be camelCase.
+    severity: warn
+    given: $.paths[*]['get','put','post','delete','options','head','patch','trace']
+    then:
+      field: operationId
+      function: casing
+      functionOptions:
+        type: camel
+  operation-summary:
+    description: Operations should declare a summary.
+    severity: info
+    given: $.paths[*]['get','put','post','delete','options','head','patch','trace']
+    then:
+      field: summary
+      function: truthy
+  operation-tags:
+    description: Operations should declare at least one tag.
+    severity: warn
+    given: $.paths[*]['get','put','post','delete','options','head','patch','trace']
+    then:
+      field: tags
+      function: defined
+  parameter-name:
+    description: Parameters must have a name.
+    severity: error
+    given:
+      - $.paths[*].parameters[*]
+      - $.paths[*][*].parameters[*]
+      - $.components.parameters[*]
+    then:
+      field: name
+      function: truthy
+  parameter-in:
+    description: Parameter locations must be a known OpenAPI value.
+    severity: error
+    given:
+      - $.paths[*].parameters[*]
+      - $.paths[*][*].parameters[*]
+      - $.components.parameters[*]
+    then:
+      field: in
+      function: enumeration
+      functionOptions:
+        values: [query, header, path, cookie]
+  response-description:
+    description: Responses must have a description.
+    severity: error
+    given: $.paths[*][*].responses[*]
+    then:
+      field: description
+      function: truthy
+  schema-type-enum:
+    description: Schema type values must be a JSON Schema primitive.
+    severity: warn
+    given:
+      - $.components.schemas[*].properties[*]
+      - $.paths[*][*].responses[*].content[*].schema.properties[*]
+    then:
+      field: type
+      function: enumeration
+      functionOptions:
+        values: [string, number, integer, boolean, array, object]

@@ -7,3 +7,9 @@
 *.o
 *.obj
 /bloodspec
+benchmarks/specs/
+benchmarks/node_modules/
+benchmarks/package-lock.json
+benchmarks/out/
+benchmarks/*.json
+!benchmarks/package.json

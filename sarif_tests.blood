@@ -57,3 +57,28 @@ test "sarif 2.1.0 output from OpenAPI 3.1 lint is structurally valid" {
     let text = lint_sarif_file("spec.json", "{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"t\",\"version\":\"1.0.0\"},\"paths\":{}}")?
     check_sarif(text, "spec.json")?
 }
+
+test "fuzz sarif serializer emits valid json" (seed: u64, mut t: std.Tape) {
+    let path = t.utf8(32)
+    let code = t.utf8(16)
+    let message = t.utf8(64)
+    let severity = if t.bool() { "error" } else { "warn" }
+    let diags: Vec<Diagnostic> = [
+        Diagnostic {
+            path,
+            line: t.uint_span(0, 20),
+            col: t.uint_span(0, 20),
+            code,
+            message,
+            severity,
+            json_ptr: t.utf8(24),
+        },
+    ]
+    let text = render(.Sarif, diags)
+    let bytes: [u8] = text
+    let cur = std.json.Cursor.new(bytes)
+    assert (cur.field("version")?.as_str()?) == "2.1.0"
+    let results = cur.field("runs")?.index(0)?.field("results")?
+    let _ = results.index(0)?.field("message")?.field("text")?.as_str()?
+    let _ = results.index(0)?.field("locations")?.index(0)?.field("physicalLocation")?.field("artifactLocation")?.field("uri")?.as_str()?
+}

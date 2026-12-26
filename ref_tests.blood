@@ -310,3 +310,39 @@ test "expansion budget stops repeated resolution" {
         assert failed
     }
 }
+
+test "fuzz ref resolve arbitrary pointer strings" (seed: u64, mut t: std.Tape) {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let r = resolver_with("api.yaml", "a:\n  b: 1\ncafé: true\n")?
+        let raw = t.utf8(48)
+        let finished: bool = false
+        try {
+            let target = r.resolve(0, raw)?
+            let done = r.deref(target)?
+            finished = done.doc == 0
+        } catch {
+            RefError.InvalidPointer { msg } => {
+                finished = !msg.is_empty()
+            },
+            RefError.Unresolved { target } => {
+                finished = !target.is_empty()
+            },
+            RefError.Cycle { target } => {
+                finished = !target.is_empty()
+            },
+            RefError.Remote { target } => {
+                finished = !target.is_empty()
+            },
+            RefError.Load { path, msg } => {
+                finished = !path.is_empty() && !msg.is_empty()
+            },
+            RefError.Depth => {
+                finished = true
+            },
+            RefError.Expansion => {
+                finished = true
+            },
+        }
+        assert finished
+    }
+}

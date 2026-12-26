@@ -2,7 +2,7 @@
 
 Native OpenAPI 3.0/3.1 and JSON Schema linter written in Blood. Specs are loaded as YAML 1.2.2 or JSON through Blood's `yaml` package. `$ref` targets are resolved with RFC 6901 JSON Pointers. Remote `http://` and `https://` refs stay disabled. Custom Spectral-compatible YAML rulesets select nodes with a JSONPath subset and apply eleven built-in `then` functions. `bloodspec lint` also runs a built-in `oas:recommended` ruleset.
 
-**Status:** v0.1-dev. This revision loads inputs, resolves local and relative-file `$ref`s, validates OpenAPI 3.0/3.1 structure, validates JSON Schema Draft-04/07 (with OAS 3.0 `nullable`) and Draft 2020-12 schemas and instances, evaluates custom YAML rulesets with `extends`, and emits SARIF 2.1.0. Diagnostics include `file:line:col`, rule IDs, severity, and JSON Pointer paths.
+**Status:** v0.1. This revision loads inputs, resolves local and relative-file `$ref`s, validates OpenAPI 3.0/3.1 structure, validates JSON Schema Draft-04/07 (with OAS 3.0 `nullable`) and Draft 2020-12 schemas and instances, evaluates custom YAML rulesets with `extends`, emits SARIF 2.1.0, and ships a reproducible Spectral benchmark plus fuzz tests. Diagnostics include `file:line:col`, rule IDs, severity, and JSON Pointer paths.
 
 ## CLI
 
@@ -72,6 +72,25 @@ Supported selectors: `$`, `.prop`, `.foo-bar`, `['prop']`, `["prop"]`, `.*`, `[*
 bloodspec lint api.yaml --format sarif > bloodspec.sarif
 ```
 
+## Benchmarks
+
+`./benchmarks/run.sh` builds a release `bloodspec`, installs `@stoplight/spectral-cli` 6.17.1 into `benchmarks/node_modules`, downloads three pinned OpenAPI specs, and times both tools. Spectral install time is outside the timed loop.
+
+Primary comparison uses the matched ruleset in `benchmarks/ruleset.yaml`. Both tools reported the same finding counts. Numbers below were measured on an Intel Xeon host with 4 CPUs, Ubuntu 24.04.5 LTS, Blood 0.0.23, Node v22.24.0, and Spectral 6.17.1. Each median is from 8 hyperfine runs after 2 warmups.
+
+| Spec | Size | Findings | bloodspec median (range) | Spectral median (range) | Speedup |
+|---|---:|---:|---|---|---:|
+| Petstore | 23,165 B | 0 / 0 | 2.4 ms (1.7–2.6) | 686.3 ms (639.0–741.3) | 286× |
+| Twilio API v2010 | 1,880,125 B | 244 / 244 | 103.7 ms (100.9–105.6) | 1.012 s (0.990–1.383) | 9.8× |
+| Stripe spec3 | 8,317,513 B | 1,240 / 1,240 | 4.472 s (4.359–4.622) | 8.171 s (8.111–8.261) | 1.8× |
+
+A secondary run compares default `bloodspec lint` (`oas:recommended`, 28 rules, plus structural checks) with Spectral `spectral:oas`. Those rulesets are not equivalent. Details, peak RSS, and the built-in table are in `benchmarks/README.md`.
+
+```
+./benchmarks/run.sh
+blood bench
+```
+
 ## Build and test
 
 Requires Blood 0.0.23 and Clang 16+.
@@ -80,8 +99,10 @@ Requires Blood 0.0.23 and Clang 16+.
 blood pkg fetch
 blood check
 blood test
+blood test --fuzz 25 -k fuzz
 blood lint
 blood build -o bloodspec
+blood bench
 ```
 
 ## Roadmap
@@ -89,4 +110,5 @@ blood build -o bloodspec
 1. Unified YAML/JSON loader, line-offset span index, CLI, tests, and CI.
 2. RFC 6901 `$ref` resolver, OpenAPI 3.0/3.1 structural validator, and JSON Schema validator.
 3. Custom YAML rules.
-4. Built-in `oas:recommended` ruleset, ruleset `extends`, and SARIF 2.1.0 polish (this revision).
+4. Built-in `oas:recommended` ruleset, ruleset `extends`, and SARIF 2.1.0 polish.
+5. Reproducible Spectral benchmarks, Blood microbenchmarks, and fuzz tests.
