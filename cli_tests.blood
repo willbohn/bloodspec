@@ -387,6 +387,37 @@ test "custom ruleset with extends inherits recommended rules" {
     }
 }
 
+test "non-ASCII path and property names lint without trapping" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.write("cafe.yaml", std.bytes.of_str("openapi: 3.0.3\ninfo:\n  title: t\n  version: 1.0.0\n  description: d\n  contact:\n    name: n\nservers:\n  - url: https://api.examplecorp.com\npaths:\n  /café/{id}:\n    get:\n      operationId: getCafe\n      description: d\n      tags: [Pets]\n      parameters:\n        - name: id\n          in: path\n          required: true\n          schema:\n            type: string\n      responses:\n        \"200\":\n          description: ok\ntags:\n  - name: Pets\ncafé:\n  name: latte\n"))?
+        std.sys.Fs.write("rules.yaml", std.bytes.of_str("rules:\n  cafe-name:\n    severity: error\n    given: $.café\n    then:\n      field: name\n      function: truthy\n"))?
+        std.sys.Env.Test.push_arg("lint")
+        std.sys.Env.Test.push_arg("--ruleset")
+        std.sys.Env.Test.push_arg("rules.yaml")
+        std.sys.Env.Test.push_arg("--format")
+        std.sys.Env.Test.push_arg("sarif")
+        std.sys.Env.Test.push_arg("cafe.yaml")
+        assert run() == 0
+    }
+}
+
+test "sarif pointer escapes slash and tilde in quoted keys" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.write("keys.yaml", std.bytes.of_str("openapi: 3.0.3\ninfo:\n  title: t\n  version: 1.0.0\npaths: {}\n\"a/b\":\n  x: 1\n\"a~b\":\n  x: 1\n"))?
+        std.sys.Fs.write("rules.yaml", std.bytes.of_str("rules:\n  slash-key:\n    severity: error\n    given: $$['a/b']\n    then:\n      field: missing\n      function: truthy\n  tilde-key:\n    severity: error\n    given: $$['a~b']\n    then:\n      field: missing\n      function: truthy\n"))?
+        std.sys.Env.Test.push_arg("lint")
+        std.sys.Env.Test.push_arg("--ruleset")
+        std.sys.Env.Test.push_arg("rules.yaml")
+        std.sys.Env.Test.push_arg("--format")
+        std.sys.Env.Test.push_arg("sarif")
+        std.sys.Env.Test.push_arg("keys.yaml")
+        assert run() == 1
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("\"path\":\"/a~1b\"")
+        assert out.contains("\"path\":\"/a~0b\"")
+    }
+}
+
 test "off rule emits nothing" {
     provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Random.Fixed } {
         std.sys.Fs.write("ok.yaml", std.bytes.of_str(VALID_OAS))?

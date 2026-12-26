@@ -103,6 +103,57 @@ test "extends cycle is rejected" {
     }
 }
 
+test "extends all preserves parent severity overrides" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.write("base.yaml", std.bytes.of_str("extends: spectral:oas\nrules:\n  info-contact: error\n"))?
+        std.sys.Fs.write("child.yaml", std.bytes.of_str("extends:\n  - [./base.yaml, all]\n"))?
+        let rs = load_path("child.yaml")?
+        let contact_error: bool = false
+        let has_license: bool = false
+        for e in rs.builtin {
+            if e.id == "info-contact" && e.severity is .Error {
+                contact_error = true
+            }
+            if e.id == "info-license" {
+                has_license = true
+            }
+        }
+        assert contact_error
+        assert has_license
+    }
+}
+
+test "explicit recommended filters non-recommended inherited rules" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.write("parent.yaml", std.bytes.of_str("extends:\n  - [spectral:oas, all]\n"))?
+        std.sys.Fs.write("child.yaml", std.bytes.of_str("extends:\n  - [./parent.yaml, recommended]\n"))?
+        let rs = load_path("child.yaml")?
+        let has_contact: bool = false
+        let has_license: bool = false
+        for e in rs.builtin {
+            if e.id == "info-contact" {
+                has_contact = true
+            }
+            if e.id == "info-license" {
+                has_license = true
+            }
+        }
+        assert has_contact
+        assert !has_license
+        let from_all = load_path("oas:all")?
+        std.sys.Fs.write("filtered.yaml", std.bytes.of_str("extends:\n  - [oas:all, recommended]\n"))?
+        let filtered = load_path("filtered.yaml")?
+        let filtered_license: bool = false
+        for e in filtered.builtin {
+            if e.id == "info-license" {
+                filtered_license = true
+            }
+        }
+        assert !from_all.builtin.is_empty()
+        assert !filtered_license
+    }
+}
+
 test "built-in ruleset names load without a file" {
     provide { std.sys.MemFs } {
         let rs = load_path("oas:recommended")?

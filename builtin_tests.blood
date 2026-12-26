@@ -110,6 +110,19 @@ test "server trailing slash is a recommended finding" {
     assert has_rule(apply_src(src, "recommended")?, "oas3-server-trailing-slash")
 }
 
+test "non-ASCII path keys do not trap during path-params" {
+    let src = "openapi: 3.0.3\ninfo:\n  title: t\n  version: 1.0.0\n  description: d\n  contact:\n    name: n\nservers:\n  - url: https://api.examplecorp.com\npaths:\n  /café/{id}:\n    get:\n      operationId: getCafe\n      description: d\n      tags: [Pets]\n      parameters:\n        - name: id\n          in: path\n          required: true\n          schema:\n            type: string\n      responses:\n        \"200\":\n          description: ok\ntags:\n  - name: Pets\n"
+    let diags = apply_src(src, "recommended")?
+    assert !has_rule(diags, "path-params")
+}
+
+test "unused component treats nested and percent-encoded refs as used" {
+    let nested = "openapi: 3.0.3\ninfo:\n  title: t\n  version: 1.0.0\n  description: d\n  contact:\n    name: n\nservers:\n  - url: https://api.examplecorp.com\npaths: {}\ncomponents:\n  schemas:\n    Pet:\n      type: object\n      properties:\n        id:\n          type: string\nx-keep:\n  $$ref: '#/components/schemas/Pet/properties/id'\n"
+    assert !has_rule(apply_src(nested, "recommended")?, "oas3-unused-component")
+    let encoded = "openapi: 3.0.3\ninfo:\n  title: t\n  version: 1.0.0\n  description: d\n  contact:\n    name: n\nservers:\n  - url: https://api.examplecorp.com\npaths: {}\ncomponents:\n  schemas:\n    \"Foo Bar\":\n      type: object\nx-keep:\n  $$ref: '#/components/schemas/Foo%20Bar'\n"
+    assert !has_rule(apply_src(encoded, "recommended")?, "oas3-unused-component")
+}
+
 test "findings include line, pointer, and description" {
     let src = "openapi: 3.0.3\ninfo:\n  title: t\n  version: 1.0.0\npaths: {}\n"
     let diags = apply_src(src, "recommended")?

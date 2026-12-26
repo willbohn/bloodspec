@@ -276,64 +276,81 @@ priv fn pointer_from_jsonpath(path: str) -> str {
     if path == "$" || path.is_empty() {
         ""
     } else {
+        let tokens = jsonpath_tokens(path)
         let out: str = ""
-        let i: u64 = if path.starts_with("$") { 1 } else { 0 }
-        let n: u64 = path.len()
-        while i < n {
-            let b: u8 = path.byte(i)
-            if b == '.' {
-                out.push("/")
-                i += 1
-            } else if b == '[' {
-                out.push("/")
-                i += 1
-                if i < n && (path.byte(i) == '\'' || path.byte(i) == '"') {
-                    let quote: u8 = path.byte(i)
-                    i += 1
-                    while i < n && path.byte(i) != quote {
-                        if path.byte(i) == '\\' && i + 1 < n {
-                            i += 1
-                        }
-                        out.push(path[i..i + 1])
-                        i += 1
-                    }
-                    if i < n {
-                        i += 1
-                    }
-                } else {
-                    while i < n && path.byte(i) != ']' {
-                        out.push(path[i..i + 1])
-                        i += 1
-                    }
-                }
-                if i < n && path.byte(i) == ']' {
-                    i += 1
-                }
-            } else if b == '~' {
-                i += 1
-            } else {
-                out.push(path[i..i + 1])
-                i += 1
-            }
+        for token in tokens {
+            out.push("/")
+            out.push(bloodspec.ptr.escape_token(token))
         }
-        escape_pointer_tokens(out)
+        out
     }
 }
 
-priv fn escape_pointer_tokens(path: str) -> str {
-    if path.is_empty() {
-        path.clone()
-    } else {
-        let parts = path.split("/")
-        let out: str = ""
-        for i in 0..parts.len() {
-            if i == 0 && parts[i].is_empty() {
-                continue
+priv fn jsonpath_tokens(path: str) -> Vec<str> {
+    let tokens: Vec<str> = []
+    let i: u64 = if path.starts_with("$") { 1 } else { 0 }
+    let n: u64 = path.len()
+    while i < n {
+        let b: u8 = path.byte(i)
+        if b == '.' {
+            i += 1
+            let start = i
+            while i < n && path.byte(i) != '.' && path.byte(i) != '[' && path.byte(i) != '~' {
+                i = next_char(path, i)
             }
-            out.push("/")
-            out.push(bloodspec.ptr.escape_token(parts[i]))
+            if i > start {
+                tokens.push(path[start..i].clone())
+            }
+        } else if b == '[' {
+            i += 1
+            if i < n && (path.byte(i) == '\'' || path.byte(i) == '"') {
+                let quote: u8 = path.byte(i)
+                i += 1
+                let token: str = ""
+                while i < n && path.byte(i) != quote {
+                    if path.byte(i) == '\\' && i + 1 < n {
+                        i += 1
+                    }
+                    let decoded_len = char_len(path, i)
+                    token.push(path[i..i + decoded_len])
+                    i += decoded_len
+                }
+                tokens.push(token)
+                if i < n {
+                    i += 1
+                }
+            } else {
+                let start = i
+                while i < n && path.byte(i) != ']' {
+                    i = next_char(path, i)
+                }
+                if i > start {
+                    tokens.push(path[start..i].clone())
+                }
+            }
+            if i < n && path.byte(i) == ']' {
+                i += 1
+            }
+        } else if b == '~' {
+            i += 1
+        } else {
+            i = next_char(path, i)
         }
-        out
+    }
+    tokens
+}
+
+priv fn next_char(text: str, i: u64) -> u64 {
+    i + char_len(text, i)
+}
+
+priv fn char_len(text: str, i: u64) -> u64 {
+    if i >= text.len() {
+        0
+    } else if text.is_char_boundary(i) {
+        std.text.decode_char(text, i).len
+    } else {
+        1
     }
 }
 

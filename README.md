@@ -25,7 +25,7 @@ bloodspec --version
 
 ## Built-in OAS ruleset
 
-`oas:recommended` implements Spectral-equivalent OpenAPI 3.0 and 3.1 rules, including `info-contact`, `info-description`, `operation-operationId-unique`, `path-params`, `typed-enum`, `oas3-unused-component`, and `no-$ref-siblings`. `no-$ref-siblings` applies to OpenAPI 3.0 only. Rules such as `info-license`, `openapi-tags-alphabetical`, and `operation-singular-tag` stay off in `recommended` and turn on with `all`.
+`oas:recommended` implements a core `spectral:oas`-compatible subset of 28 OpenAPI 3.0 and 3.1 rules, including `info-contact`, `info-description`, `operation-operationId-unique`, `path-params`, `typed-enum`, `oas3-unused-component`, and `no-$ref-siblings`. `no-$ref-siblings` applies to OpenAPI 3.0 only. Rules such as `info-license`, `openapi-tags-alphabetical`, and `operation-singular-tag` stay off in `recommended` and turn on with `all`. This is not the full Spectral OAS ruleset.
 
 ```
 bloodspec lint api.yaml

@@ -227,35 +227,45 @@ priv fn load_extends(from: str, name: str, mut stack: Vec<str>) -> Ruleset needs
 }
 
 priv fn merge_parent(parent: Ruleset, mode: Option<str>, mut builtin: Vec<bloodspec.builtin.Enabled>, mut rules: Vec<Rule>) {
-    let chosen = mode ?? "recommended"
-    if chosen == "off" {
-        for e in parent.builtin {
-            upsert_builtin(mut builtin, bloodspec.builtin.Enabled { id: e.id.clone(), description: e.description.clone(), severity: .Off })
-        }
-        for rule in parent.rules {
-            upsert_rule(mut rules, Rule { id: rule.id.clone(), description: rule.description.clone(), message: rule.message.clone(), severity: .Off, given: rule.given.clone(), resolved: rule.resolved, checks: rule.checks.clone() })
-        }
-    } else if chosen == "all" {
-        if bloodspec.builtin.is_builtin(parent.loaded.path) || !parent.builtin.is_empty() {
-            for e in bloodspec.builtin.enabled_for("all") {
+    if mode is .None {
+        copy_parent(parent, mut builtin, mut rules)
+    } else if mode is .Some(chosen) {
+        if chosen == "off" {
+            for e in parent.builtin {
+                upsert_builtin(mut builtin, bloodspec.builtin.Enabled { id: e.id.clone(), description: e.description.clone(), severity: .Off })
+            }
+            for rule in parent.rules {
+                upsert_rule(mut rules, Rule { id: rule.id.clone(), description: rule.description.clone(), message: rule.message.clone(), severity: .Off, given: rule.given.clone(), resolved: rule.resolved, checks: rule.checks.clone() })
+            }
+        } else if chosen == "all" {
+            copy_parent(parent, mut builtin, mut rules)
+            if bloodspec.builtin.is_builtin(parent.loaded.path) || !parent.builtin.is_empty() {
+                for e in bloodspec.builtin.enabled_for("all") {
+                    if builtin_index(builtin, e.id) is .None {
+                        upsert_builtin(mut builtin, e.clone())
+                    }
+                }
+            }
+        } else {
+            for e in parent.builtin {
+                if bloodspec.builtin.lookup(e.id) is .Some(spec) && !spec.recommended {
+                    continue
+                }
                 upsert_builtin(mut builtin, e.clone())
             }
-        }
-        for e in parent.builtin {
-            if bloodspec.builtin.lookup(e.id) is .None {
-                upsert_builtin(mut builtin, e.clone())
+            for rule in parent.rules {
+                upsert_rule(mut rules, rule.clone())
             }
         }
-        for rule in parent.rules {
-            upsert_rule(mut rules, rule.clone())
-        }
-    } else {
-        for e in parent.builtin {
-            upsert_builtin(mut builtin, e.clone())
-        }
-        for rule in parent.rules {
-            upsert_rule(mut rules, rule.clone())
-        }
+    }
+}
+
+priv fn copy_parent(parent: Ruleset, mut builtin: Vec<bloodspec.builtin.Enabled>, mut rules: Vec<Rule>) {
+    for e in parent.builtin {
+        upsert_builtin(mut builtin, e.clone())
+    }
+    for rule in parent.rules {
+        upsert_rule(mut rules, rule.clone())
     }
 }
 

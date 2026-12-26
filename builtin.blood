@@ -740,13 +740,33 @@ priv fn check_unused_components(resolver: bloodspec.ref.Resolver, doc_idx: u64, 
             if bloodspec.node.is_map(loaded.doc, group) {
                 for k in bloodspec.node.map_keys(loaded.doc, group) {
                     let name = bloodspec.node.as_str(loaded.doc, k) ?? ""
-                    let expect = "#/components/$kind/${bloodspec.ptr.escape_token(name)}"
-                    if !refs.contains(expect) {
+                    if !component_referenced(refs, kind, name) {
                         emit_at(resolver, doc_idx, k, bloodspec.ptr.push_token(bloodspec.ptr.push_token("/components", kind), name), rule, "Potentially unused component has been detected.", mut diags)
                     }
                 }
             }
         }
+    }
+}
+
+priv fn component_referenced(refs: Vec<str>, kind: str, name: str) -> bool {
+    let found: bool = false
+    for raw in refs {
+        if ref_targets_component(raw, kind, name) {
+            found = true
+        }
+    }
+    found
+}
+
+priv fn ref_targets_component(raw: str, kind: str, name: str) -> bool {
+    let fragment = if raw.starts_with("#") { raw.clone() } else { "#$raw" }
+    try {
+        let pointer = bloodspec.ptr.parse_fragment(fragment)?
+        pointer.tokens.len() >= 3 && pointer.tokens[0] == "components" && pointer.tokens[1] == kind && pointer.tokens[2] == name
+    } catch {
+        bloodspec.ptr.PtrError.Invalid { .. } => false,
+        bloodspec.ptr.PtrError.Missing { .. } => false,
     }
 }
 
@@ -964,8 +984,11 @@ priv fn normalize_path(path: str) -> str {
             if i < n {
                 i += 1
             }
+        } else if path.is_char_boundary(i) {
+            let decoded = std.text.decode_char(path, i)
+            out.push(path[i..i + decoded.len])
+            i += decoded.len
         } else {
-            out.push(path[i..i + 1])
             i += 1
         }
     }
