@@ -164,6 +164,37 @@ test "resolved recursive descent follows file refs" {
     }
 }
 
+test "resolved descent revisits shared ref targets" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let src = "paths:\n  /a:\n    get:\n      responses:\n        \"200\":\n          $$ref: '#/components/responses/Ok'\n  /b:\n    get:\n      responses:\n        \"200\":\n          $$ref: '#/components/responses/Ok'\ncomponents:\n  responses:\n    Ok:\n      description: ok\n"
+        let loaded = load_src(src)?
+        let r = bloodspec.ref.Resolver.new()?
+        let idx = r.add_doc(move loaded)
+        let hits = eval_resolved(mut r, idx, parse("$..description")?, true)
+        assert hits.len() == 3
+        let paths = paths_of(hits)
+        let saw_a: bool = false
+        let saw_b: bool = false
+        let saw_comp: bool = false
+        for p in paths {
+            if p.contains("/a") {
+                saw_a = true
+            }
+            if p.contains("/b") {
+                saw_b = true
+            }
+            if p.contains("components") {
+                saw_comp = true
+            }
+        }
+        assert saw_a
+        assert saw_b
+        assert saw_comp
+        let wild = eval_resolved(mut r, idx, parse("$..*")?, true)
+        assert wild.len() > 3
+    }
+}
+
 test "resolved filter traverses refs" {
     provide { std.sys.MemFs, std.sys.Random.Fixed } {
         let src = "items:\n  - $$ref: '#/defs/Pet'\ndefs:\n  Pet:\n    type: object\n"

@@ -859,11 +859,13 @@ priv fn descend_prop_resolved(mut resolver: bloodspec.ref.Resolver, cur: Cursor,
     if seen.contains(key) {
         return
     }
+    let mark: u64 = seen.len()
     seen.push(key)
     budget -= 1
     let ctx = resolved_ctx(resolver)
     step_prop(ctx, cur.clone_cursor(), name, mut out)
     walk_children_resolved(mut resolver, cur, name, true, depth, mut budget, mut seen, mut out)
+    seen.truncate(mark)
 }
 
 priv fn descend_wild_resolved(mut resolver: bloodspec.ref.Resolver, cur: Cursor, depth: u64, mut budget: u64, mut seen: Vec<str>, mut out: Vec<Cursor>) -> () needs { std.sys.Fs } {
@@ -874,10 +876,12 @@ priv fn descend_wild_resolved(mut resolver: bloodspec.ref.Resolver, cur: Cursor,
     if seen.contains(key) {
         return
     }
+    let mark: u64 = seen.len()
     seen.push(key)
     budget -= 1
     out.push(cur.clone_cursor())
     walk_children_resolved(mut resolver, cur, "", false, depth, mut budget, mut seen, mut out)
+    seen.truncate(mark)
 }
 
 priv fn walk_children_resolved(mut resolver: bloodspec.ref.Resolver, cur: Cursor, name: str, named: bool, depth: u64, mut budget: u64, mut seen: Vec<str>, mut out: Vec<Cursor>) -> () needs { std.sys.Fs } {
